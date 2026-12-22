@@ -10,6 +10,8 @@ pansou /api/search ──> bridge ──"/mirror <url>"──> Telegram chat ─
 - **镜像**：`ghcr.io/tel9980/pansou-leech-bridge:latest`（另有 `:main` / `:sha-xxx` 固定版本标签）
 - **协议**：MIT
 
+> **只用 Dockge / 不会敲命令行？** 直接看 [README-Dockge.md](README-Dockge.md)，全程图形界面复制粘贴，无需终端。
+
 ---
 
 ## 目录
@@ -104,35 +106,33 @@ PROXY=socks5://127.0.0.1:1080      # 国内访问 Telegram 一般需要
 
 ### Step 2：登录一次，拿到 `TELETHON_SESSION`
 
-bridge 需要一个 Telegram **用户会话**来发命令。在**本机**（不是容器里）装依赖并交互登录：
+bridge 需要一个 Telegram **用户会话**来发命令。现在登录也可以**全程不改代码、只靠两行配置**完成，不一定要在终端交互输入。
+
+**非交互登录（Docker / Dockge 推荐）**：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tel9980/pansou-leech-bridge/main/requirements.txt -o requirements.txt
-curl -fsSL https://raw.githubusercontent.com/tel9980/pansou-leech-bridge/main/bridge.py -o bridge.py
-python3 -m pip install -r requirements.txt
-python3 bridge.py login
+# 先在 .env 填好 PHONE=+8613800138000，然后：
+docker compose run --rm bridge sendcode     # ① 请求验证码
+# Telegram App 收到验证码后，在 .env 填 LOGIN_CODE=12345（及日志里的 PHONE_HASH），然后：
+docker compose run --rm bridge login       # ② 完成登录
 ```
 
-按提示输入手机号、验证码（开了 2FA 再输密码）。成功后会打印：
+`login` 成功后打印：
 
 ```
 === LOGIN OK ===
 User: 12345678 (your_name)
-TELETHON_SESSION (copy this into .env for Docker):
-1AaBcDeFg...（一长串）
+TELETHON_SESSION (copy this whole line into .env):
+TELETHON_SESSION=1AaBcDeFg...（一长串）
 === END ===
 ```
 
-把那串复制到 `.env`：
+把 `TELETHON_SESSION=` 那整行复制到 `.env`，并把 `LOGIN_CODE` 清空。这样容器无需挂载 session 文件，直接读字符串会话。开了 2FA 的账号若提示，再填 `TWOFA_PASSWORD` 重跑一次 `login`。
 
-```ini
-TELETHON_SESSION=1AaBcDeFg...
-```
-
-这样容器无需挂载 session 文件，直接读字符串会话。
+**交互式登录（本机终端兜底）**：填好 `API_ID`/`API_HASH` 后运行 `python3 bridge.py login`，按提示输入手机号、验证码（开了 2FA 再输密码）。
 
 > **备选**：留空 `TELETHON_SESSION`，`login` 会在 `./data/bridge.session` 生成文件会话；`docker-compose.yml` 已挂载 `./data`，也能直接用。
-> **如果登录卡住或要指定手机号**：在 `.env` 填 `PHONE=+8613800138000`。
+> **只用 Dockge 图形界面？** 看 [README-Dockge.md](README-Dockge.md)，全套连 `sendcode`/`login` 都只需改 yaml、点 Save/Start，不碰终端。
 
 ### Step 3：按顺序验证三步（强烈建议别跳过）
 
@@ -183,7 +183,8 @@ INFO bridge: cycle done: sent=10 skipped=2 failed=0
 
 | 命令 | 作用 | 需要 Telegram 会话？ |
 |---|---|---|
-| `login` | 交互式登录，生成文件会话并打印 `TELETHON_SESSION` | 它会创建会话 |
+| `sendcode` | 非交互登录第 1 步：请求 Telegram 验证码（填 `PHONE` 后运行） | 它会创建会话 |
+| `login` | 非交互登录第 2 步：用 `.env` 的 `LOGIN_CODE` 完成登录并打印 `TELETHON_SESSION`；不填 `LOGIN_CODE` 时退化为交互式登录 | 它会创建会话 |
 | `check` | 检查 pansou `/api/health`、Telegram 授权、目标 chat 可访问；不发送任何消息 | ✅（`DRY_RUN=true` 时跳过 Telegram 检查） |
 | `search` | 逐个关键词调用 pansou，把结果以 JSON 打印到 stdout | ❌ |
 | `once` | 跑一轮：搜索 → 去重 → 发送，然后退出（适合 cron / GitHub Actions 定时任务） | ✅ |
@@ -227,8 +228,11 @@ docker run --rm --env-file .env ghcr.io/tel9980/pansou-leech-bridge:latest <命�
 |---|---|---|
 | `TARGET_CHAT` | 空 | 发命令的目标 chat id（`-100` 开头），发送类命令必填 |
 | `BOT_COMMAND` | `/mirror` | `/mirror` = 搬运到网盘；`/leech` = 下载并上传到 Telegram |
-| `API_ID` / `API_HASH` | 空 | my.telegram.org 应用凭据；`login` 与文件会话必需 |
+| `API_ID` / `API_HASH` | 空 | my.telegram.org 应用凭据；`sendcode`/`login` 与文件会话必需 |
 | `PHONE` | 空 | 登录手机号，如 `+8613800138000`；不填则交互式询问 |
+| `LOGIN_CODE` | 空 | Telegram 发到 App 的验证码，`login` 非交互登录时必填（用完请清空） |
+| `PHONE_HASH` | 空 | `sendcode` 输出的哈希，`login` 时按需填入 |
+| `TWOFA_PASSWORD` | 空 | 账号开启两步验证时的密码，登录提示 2FA 才填 |
 | `TELETHON_SESSION` | 空 | 字符串会话，容器推荐；设了就不需要 `API_ID`/`API_HASH`/session 文件 |
 | `SESSION_PATH` | `./data/bridge` | 文件会话路径前缀（实际生成 `<PATH>.session`） |
 

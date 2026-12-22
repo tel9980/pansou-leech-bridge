@@ -6,13 +6,16 @@ Searches pansou's /api/search, extracts sharing links, and sends
 mirror-leech-telegram-bot starts downloading/uploading.
 
 Commands:
-    login    Interactive: bootstrap a Telethon session (file + printable string)
-    check    Validate config, ping pansou, verify Telegram access (no send)
-    search   Only query pansou and print results (no Telegram needed)
-    once     One search -> dedup -> send cycle, then exit
-    daemon   Repeat `once` every INTERVAL_SEC seconds
+    sendcode  Send Telegram login code (fill the code into .env LOGIN_CODE)
+    login     Complete login using LOGIN_CODE from .env, print TELETHON_SESSION
+              (without LOGIN_CODE it falls back to interactive login)
+    check     Validate config, ping pansou, verify Telegram access (no send)
+    search    Only query pansou and print results (no Telegram needed)
+    once      One search -> dedup -> send cycle, then exit
+    daemon    Repeat `once` every INTERVAL_SEC seconds
 
 All configuration comes from environment variables (see config.example.env).
+The .env file is loaded automatically on startup.
 """
 from __future__ import annotations
 
@@ -114,6 +117,9 @@ class Config:
     api_id: int = 0
     api_hash: str = ""
     phone: str = ""
+    login_code: str = ""
+    phone_hash: str = ""
+    twofa_password: str = ""
     session_string: str = ""
     session_path: str = "./data/bridge"
     db_path: str = "./data/bridge.db"
@@ -148,6 +154,9 @@ class Config:
             api_id=int(os.getenv("API_ID", "0") or 0),
             api_hash=os.getenv("API_HASH", ""),
             phone=os.getenv("PHONE", ""),
+            login_code=os.getenv("LOGIN_CODE", ""),
+            phone_hash=os.getenv("PHONE_HASH", ""),
+            twofa_password=os.getenv("TWOFA_PASSWORD", ""),
             session_string=os.getenv("TELETHON_SESSION", ""),
             session_path=os.getenv("SESSION_PATH", "./data/bridge"),
             db_path=os.getenv("DB_PATH", "./data/bridge.db"),
@@ -314,24 +323,71 @@ def make_client(cfg: Config):
     )
 
 
+async def _login_finalize(client, cfg: Config) -> None:
+    """Handle optional 2FA and print the reusable session string."""
+    from telethon.errors import SessionPasswordNeededError
+
+    try:
+        me = await client.get_me()
+    except SessionPasswordNeededError:
+        if not cfg.twofa_password:
+            raise RuntimeError(
+                "2FA is enabled: fill TWOFA_PASSWORD in .env and run `login` again"
+            )
+        await client.sign_in(password=cfg.twofa_password)
+        me = await client.get_me()
+    if me is None:
+        raise RuntimeError("Login failed: no user returned")
+    print("\n=== LOGIN OK ===")
+    print(f"User: {me.id} ({me.username or me.first_name})")
+    print("LOGIN_CODE=  # clear the one-time code in .env")
+    print("TELETHON_SESSION (copy this whole line into .env):")
+    print(f"TELETHON_SESSION={client.session.save()}")
+    print("=== END ===\n")
+
+
+async def do_send_code(cfg: Config) -> None:
+    """Step 1 of non-interactive login: request a Telegram login code."""
+    if not (cfg.api_id and cfg.api_hash and cfg.phone):
+        raise ValueError("sendcode requires API_ID, API_HASH and PHONE in .env")
+    client = make_client(cfg)
+    async with client:
+        await client.connect()
+        sent = await client.send_code_request(cfg.phone)
+        LOG.info("Code sent to %s; fill LOGIN_CODE in .env, then run `login`",
+                 cfg.phone)
+        print(f"PHONE_HASH={sent.phone_hash}  # fill into .env PHONE_HASH")
+
+
 async def do_login(cfg: Config) -> None:
+    """Complete login using LOGIN_CODE from .env; interactive fallback."""
     from telethon.errors import SessionPasswordNeededError
 
     if not (cfg.api_id and cfg.api_hash):
         raise ValueError("login requires API_ID and API_HASH")
     client = make_client(cfg)
     async with client:
+        if cfg.phone and cfg.login_code:
+            # Non-interactive path: two steps via .env values.
+            await client.connect()
+            try:
+                await client.sign_in(
+                    phone=cfg.phone,
+                    code=cfg.login_code,
+                    phone_hash=cfg.phone_hash,
+                )
+            except SessionPasswordNeededError:
+                if not cfg.twofa_password:
+                    raise RuntimeError(
+                        "2FA is enabled: fill TWOFA_PASSWORD in .env and run `login` again"
+                    )
+                await client.sign_in(password=cfg.twofa_password)
+            await _login_finalize(client, cfg)
+            return
+
+        # Interactive fallback (for local terminal use only).
         await client.start(phone=cfg.phone or None)
-        if not client.is_connected():
-            raise RuntimeError("Login failed")
-        if await client.get_me() is None:
-            raise SessionPasswordNeededError("2FA required")
-        me = await client.get_me()
-        print("\n=== LOGIN OK ===")
-        print(f"User: {me.id} ({me.username or me.first_name})")
-        print("TELETHON_SESSION (copy this into .env for Docker):")
-        print(client.session.save())
-        print("=== END ===\n")
+        await _login_finalize(client, cfg)
 
 
 async def do_check(cfg: Config) -> None:
@@ -413,6 +469,9 @@ async def run_cycle(cfg: Config, store: DedupStore, keyword: str) -> None:
 
 
 async def run(cfg: Config, command: str) -> None:
+    if command == "sendcode":
+        await do_send_code(cfg)
+        return
     if command == "login":
         await do_login(cfg)
         return
@@ -456,7 +515,7 @@ def main() -> int:
         "command",
         nargs="?",
         default="daemon",
-        choices=["login", "check", "search", "once", "daemon"],
+        choices=["sendcode", "login", "check", "search", "once", "daemon"],
     )
     args = parser.parse_args()
     load_env_file()

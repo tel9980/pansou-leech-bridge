@@ -1,0 +1,11 @@
+services:
+  bridge:
+    image: ghcr.io/tel9980/pansou-leech-bridge:latest
+    build: .
+    container_name: pansou-leech-bridge
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    command: ["daemon"]

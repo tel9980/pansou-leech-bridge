@@ -49,7 +49,7 @@ def test_search_extracts_from_both_shapes_and_dedupes():
         ],
     })
     links = client.search("速度与激情")
-    assert [l["url"] for l in links] == [
+    assert [link["url"] for link in links] == [
         "https://pan.quark.cn/s/aaa",
         "https://pan.baidu.com/s/bbb",
         "https://pan.aliyun.com/s/ccc",

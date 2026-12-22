@@ -156,7 +156,9 @@ INFO bridge: round done: sent=10 skipped=2 failed=0
   docker compose exec bridge python3 bridge.py status
   ```
 
-  会输出一段 JSON（总数、各状态数量、最近 10 条、数据库大小）。
+  会输出一段 JSON（总数、各状态数量、最近 10 条、数据库大小、待重试条数、pending/failed 列表、按关键词统计）。
+
+- **手动补发一条**：在终端里跑 `docker compose exec bridge python3 bridge.py send "https://pan.baidu.com/s/xxxx"`，已发过的会提示 skipped。
 
 ---
 
@@ -173,6 +175,9 @@ INFO bridge: round done: sent=10 skipped=2 failed=0
 | `Missing required config: TARGET_CHAT` | chat id 没填或填错，回第一步拿 |
 | 容器显示 `unhealthy` | 一般是有个名字带 `data` 的目录没挂对，检查 compose 里 `./data:/app/data` 这一行 |
 | 某条链接隔几小时又发了一次 | 你开了 `PENDING_RETRY_HOURS`（默认是 0 不重发）；想关掉就删掉那行或改成 0 |
+| `skip (pending (waiting))` | 在重试窗口内，等 `PENDING_RETRY_HOURS` 过了才会重发（正常） |
+| `FloodWait Ns, sleeping then retrying once` | Telegram 限流，bridge 自己等了一下重试（正常；`N` 超过 `FLOOD_WAIT_MAX_SEC` 会放弃这条） |
+| `another round is running (lock held), skip this round` | 上一轮还没跑完，本轮跳过，防止两条同时发（正常） |
 
 ---
 
@@ -200,7 +205,13 @@ A：把 `MAX_PER_RUN` 改小（如 `3`），`SEND_INTERVAL_SEC` 改大（如 `5`
 A：默认只发 `/mirror 链接`。如果你的 bot 支持，加一行 `BOT_COMMAND_TEMPLATE: "/mirror {url} {password}"`，提取码就会一起发过去。
 
 **Q：发送成功但 bot 没搬，能不能自动重发？**
-A：默认不能判断 bot 是否搬成功（bot 不回执），所以默认不重发。愿意接受重复风险的话，加 `PENDING_RETRY_HOURS: "6"`、`MAX_ATTEMPTS: "2"`。
+A：默认不能判断 bot 是否搬成功，所以默认不重发。愿意接受重复风险的话，加 `PENDING_RETRY_HOURS: "6"`、`MAX_ATTEMPTS: "2"`。如果你的 bot 会回复「已完成/失败」，可以再加 `ACK_ENABLED: "true"`，bridge 会根据回复把链接标成成功或失败。
+
+**Q：想让同一部片在百度、夸克都只发一次？**
+A：加 `DEDUP_BY_TITLE: "true"`（按 pansou 给的标题归一化后去重，同一个 chat 内跨网盘只发一次）。
+
+**Q：有两个群，想按网盘类型分开发？**
+A：加 `TARGET_CHATS: "-100111,-100222"` 和 `ROUTE_BY_TYPE: "baidu:-100111,quark:-100222"`。
 
 ---
 
@@ -238,6 +249,17 @@ A：默认不能判断 bot 是否搬成功（bot 不回执），所以默认不�
       # MAX_ATTEMPTS: "3"
       # DEDUP_TTL_DAYS: "90"
       # ALERT_AFTER_FAILED_ROUNDS: "3"
+      # PANSOU_RETRIES: "3"
+      # TARGET_CHATS: "-1001111111111,-1002222222222"
+      # ROUTE_BY_TYPE: "baidu:-1001111111111,quark:-1002222222222"
+      # DEDUP_BY_TITLE: "false"
+      # STALE_SENDING_MINUTES: "30"
+      # FLOOD_WAIT_MAX_SEC: "300"
+      # ACK_ENABLED: "false"
+      # ACK_SUCCESS_WORDS: "任务已加入队列,开始下载,已完成,上传成功,queued,started,completed"
+      # ACK_FAILURE_WORDS: "失败,错误,error,failed"
+      # ACK_LOOKBACK: "100"
+      # LOG_FORMAT: "text"
 ```
 > 这个模板里不用填 `LOGIN_CODE` / `PHONE_HASH` / `TWOFA_PASSWORD`——登录那一步已经做完了。
 

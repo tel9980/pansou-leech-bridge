@@ -11,13 +11,15 @@ Commands:
               (without LOGIN_CODE it falls back to interactive login)
     check     Validate config, ping pansou, verify Telegram access (no send)
     search    Only query pansou and print results (no Telegram needed)
-    once      One round over all keywords: search -> dedup -> send, then exit
-    daemon    Repeat `once` every INTERVAL_SEC seconds
+    once      One round: due retries + all keywords, then exit
+    daemon    Repeat `once` every INTERVAL_SEC seconds (graceful on SIGTERM)
+    send      Manually send one link: `send <url> [password]`
     status    Print dedup store statistics (no network)
     ping      Lightweight liveness check (dedup DB readable); for healthcheck
 
 All configuration comes from environment variables (see config.example.env).
-The .env file is loaded automatically on startup.
+The .env file is loaded automatically on startup. Secret values can also be
+supplied via <NAME>_FILE (Docker secrets).
 """
 from __future__ import annotations
 
@@ -26,21 +28,47 @@ import asyncio
 import json
 import logging
 import os
+import re
+import signal
 import sqlite3
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import requests
 
 LOG = logging.getLogger("bridge")
 
+# Secrets that may be provided as <NAME>_FILE (Docker secrets / K8s mounts).
+SECRET_ENV_VARS = (
+    "PANSOU_TOKEN",
+    "API_HASH",
+    "PHONE",
+    "LOGIN_CODE",
+    "PHONE_HASH",
+    "TWOFA_PASSWORD",
+    "TELETHON_SESSION",
+)
+
+# Query parameters that are tracking noise and safe to drop when normalizing.
+_TRACKING_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "from", "spm", "share_source", "share_token", "source", "ref",
+}
+
+_DEFAULT_ACK_SUCCESS = [
+    "任务已加入队列", "开始下载", "已完成", "上传成功", "保存成功",
+    "queued", "started", "completed", "success",
+]
+_DEFAULT_ACK_FAILURE = ["失败", "错误", "error", "failed"]
+
 
 # --------------------------------------------------------------------------- #
-# config
+# small helpers
 # --------------------------------------------------------------------------- #
 def _split(value: str | None) -> list[str]:
     if not value:
@@ -52,6 +80,37 @@ def _bool(value: str | None, default: bool = False) -> bool:
     if value is None or value == "":
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env(name: str, default: str = "") -> str:
+    """Read NAME, or NAME_FILE (Docker secrets) when the file variant is set."""
+    file_path = os.getenv(f"{name}_FILE")
+    if file_path:
+        p = Path(file_path)
+        if not p.is_file():
+            raise ValueError(f"{name}_FILE points to a missing file: {file_path}")
+        return p.read_text(encoding="utf-8").strip()
+    return os.getenv(name, default)
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from None
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from None
 
 
 def load_env_file(path: str | None = None) -> None:
@@ -98,6 +157,73 @@ def _parse_proxy(url: str | None) -> tuple[tuple | None, dict | None]:
     return telethon_proxy, {"http": url, "https": url}
 
 
+def normalize_url(url: str) -> str:
+    """Lower-case scheme/host, drop tracking query params and trailing slash."""
+    raw = (url or "").strip()
+    try:
+        p = urlparse(raw)
+    except ValueError:
+        return raw
+    if not p.scheme or not p.netloc:
+        return raw
+    query = [
+        (k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
+        if k.lower() not in _TRACKING_PARAMS
+    ]
+    path = p.path.rstrip("/") or ""
+    return urlunparse((
+        p.scheme.lower(), p.netloc.lower(), path, p.params,
+        urlencode(query), p.fragment,
+    ))
+
+
+def title_key(note: str) -> str | None:
+    """Normalized title used for cross-netdisk dedup (letters/digits only)."""
+    if not note:
+        return None
+    key = re.sub(r"[\W_]+", "", note.lower(), flags=re.UNICODE)
+    return key or None
+
+
+def _guess_type(url: str) -> str:
+    host = urlparse(url).netloc.lower()
+    table = {
+        "pan.baidu.com": "baidu", "yun.baidu.com": "baidu",
+        "pan.quark.cn": "quark",
+        "pan.aliyun.com": "aliyun", "www.aliyundrive.com": "aliyun",
+        "aliyundrive.com": "aliyun", "www.alipan.com": "aliyun",
+        "alipan.com": "aliyun",
+        "115.com": "115", "115cdn.com": "115",
+        "cloud.189.cn": "tianyi", "caiyun.139.com": "mobile",
+        "pan.xunlei.com": "xunlei",
+    }
+    for suffix, kind in table.items():
+        if host == suffix or host.endswith("." + suffix):
+            return kind
+    return "unknown"
+
+
+def _parse_route_map(value: str | None) -> dict[str, str]:
+    """Parse ``quark:-100123,baidu:-100456`` into a dict."""
+    out: dict[str, str] = {}
+    for item in _split(value):
+        if ":" not in item:
+            raise ValueError(
+                f"Invalid ROUTE_BY_TYPE entry {item!r}; expected type:chat_id"
+            )
+        kind, _, chat = item.partition(":")
+        kind, chat = kind.strip(), chat.strip()
+        if not kind or not chat:
+            raise ValueError(
+                f"Invalid ROUTE_BY_TYPE entry {item!r}; expected type:chat_id"
+            )
+        out[kind] = chat
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# config
+# --------------------------------------------------------------------------- #
 @dataclass
 class Config:
     pansou_url: str = "http://127.0.0.1:8888"
@@ -112,8 +238,11 @@ class Config:
     res: str = "merge"
     refresh: bool = False
     request_timeout: int = 60
+    pansou_retries: int = 3
 
     target_chat: str = ""
+    target_chats: list[str] = field(default_factory=list)
+    route_by_type: dict[str, str] = field(default_factory=dict)
     bot_command: str = "/mirror"
     bot_command_template: str = ""
     api_id: int = 0
@@ -132,11 +261,26 @@ class Config:
     dry_run: bool = False
     proxy_url: str = ""
     log_level: str = "INFO"
+    log_format: str = "text"
 
     # dedup state machine
     pending_retry_hours: float = 0.0   # 0 = never auto-retry
     max_attempts: int = 3
     dedup_ttl_days: int = 0            # 0 = never purge
+    dedup_by_title: bool = False
+    stale_sending_minutes: int = 30
+
+    # bot acknowledgement tracking
+    ack_enabled: bool = False
+    ack_success_words: list[str] = field(
+        default_factory=lambda: list(_DEFAULT_ACK_SUCCESS))
+    ack_failure_words: list[str] = field(
+        default_factory=lambda: list(_DEFAULT_ACK_FAILURE))
+    ack_max_age_minutes: int = 120
+    ack_lookback: int = 100
+
+    # flood wait
+    flood_wait_max: int = 300
 
     # alerting
     alert_after_failed_rounds: int = 3  # 0 = disabled
@@ -146,9 +290,13 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
+        target_chat = os.getenv("TARGET_CHAT", "").strip()
+        target_chats = _split(os.getenv("TARGET_CHATS"))
+        if not target_chats and target_chat:
+            target_chats = [target_chat]
         cfg = cls(
             pansou_url=os.getenv("PANSOU_URL", "http://127.0.0.1:8888").rstrip("/"),
-            pansou_token=os.getenv("PANSOU_TOKEN", ""),
+            pansou_token=_env("PANSOU_TOKEN"),
             keywords=_split(os.getenv("KEYWORDS")),
             cloud_types=_split(os.getenv("CLOUD_TYPES")),
             filter_include=_split(os.getenv("FILTER_INCLUDE")),
@@ -158,39 +306,99 @@ class Config:
             src=os.getenv("SRC", "all"),
             res=os.getenv("RES", "merge"),
             refresh=_bool(os.getenv("REFRESH")),
-            request_timeout=int(os.getenv("REQUEST_TIMEOUT", "60")),
-            target_chat=os.getenv("TARGET_CHAT", ""),
+            request_timeout=_env_int("REQUEST_TIMEOUT", 60),
+            pansou_retries=_env_int("PANSOU_RETRIES", 3),
+            target_chat=target_chat,
+            target_chats=target_chats,
+            route_by_type=_parse_route_map(os.getenv("ROUTE_BY_TYPE")),
             bot_command=os.getenv("BOT_COMMAND", "/mirror"),
             bot_command_template=os.getenv("BOT_COMMAND_TEMPLATE", ""),
-            api_id=int(os.getenv("API_ID", "0") or 0),
-            api_hash=os.getenv("API_HASH", ""),
-            phone=os.getenv("PHONE", ""),
-            login_code=os.getenv("LOGIN_CODE", ""),
-            phone_hash=os.getenv("PHONE_HASH", ""),
-            twofa_password=os.getenv("TWOFA_PASSWORD", ""),
-            session_string=os.getenv("TELETHON_SESSION", ""),
+            api_id=_env_int("API_ID", 0),
+            api_hash=_env("API_HASH"),
+            phone=_env("PHONE"),
+            login_code=_env("LOGIN_CODE"),
+            phone_hash=_env("PHONE_HASH"),
+            twofa_password=_env("TWOFA_PASSWORD"),
+            session_string=_env("TELETHON_SESSION"),
             session_path=os.getenv("SESSION_PATH", "./data/bridge"),
             db_path=os.getenv("DB_PATH", "./data/bridge.db"),
-            max_per_run=int(os.getenv("MAX_PER_RUN", "10")),
-            send_interval=float(os.getenv("SEND_INTERVAL_SEC", "2")),
-            interval=int(os.getenv("INTERVAL_SEC", "3600")),
+            max_per_run=_env_int("MAX_PER_RUN", 10),
+            send_interval=_env_float("SEND_INTERVAL_SEC", 2.0),
+            interval=_env_int("INTERVAL_SEC", 3600),
             dry_run=_bool(os.getenv("DRY_RUN")),
             proxy_url=os.getenv("PROXY", ""),
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
-            pending_retry_hours=float(os.getenv("PENDING_RETRY_HOURS", "0") or 0),
-            max_attempts=int(os.getenv("MAX_ATTEMPTS", "3")),
-            dedup_ttl_days=int(os.getenv("DEDUP_TTL_DAYS", "0") or 0),
-            alert_after_failed_rounds=int(
-                os.getenv("ALERT_AFTER_FAILED_ROUNDS", "3")
-            ),
+            log_format=os.getenv("LOG_FORMAT", "text").strip().lower(),
+            pending_retry_hours=_env_float("PENDING_RETRY_HOURS", 0.0),
+            max_attempts=_env_int("MAX_ATTEMPTS", 3),
+            dedup_ttl_days=_env_int("DEDUP_TTL_DAYS", 0),
+            dedup_by_title=_bool(os.getenv("DEDUP_BY_TITLE")),
+            stale_sending_minutes=_env_int("STALE_SENDING_MINUTES", 30),
+            ack_enabled=_bool(os.getenv("ACK_ENABLED")),
+            ack_success_words=_split(os.getenv("ACK_SUCCESS_WORDS"))
+            or list(_DEFAULT_ACK_SUCCESS),
+            ack_failure_words=_split(os.getenv("ACK_FAILURE_WORDS"))
+            or list(_DEFAULT_ACK_FAILURE),
+            ack_max_age_minutes=_env_int("ACK_MAX_AGE_MINUTES", 120),
+            ack_lookback=_env_int("ACK_LOOKBACK", 100),
+            flood_wait_max=_env_int("FLOOD_WAIT_MAX_SEC", 300),
+            alert_after_failed_rounds=_env_int("ALERT_AFTER_FAILED_ROUNDS", 3),
         )
         cfg.telethon_proxy, cfg.requests_proxies = _parse_proxy(cfg.proxy_url)
         return cfg
 
+    def chats(self) -> list[str]:
+        if self.target_chats:
+            return [c for c in self.target_chats if c]
+        return [self.target_chat] if self.target_chat else []
+
+    def chat_for_type(self, kind: str) -> str:
+        chats = self.chats()
+        if self.route_by_type and kind in self.route_by_type:
+            return self.route_by_type[kind]
+        return chats[0] if chats else ""
+
+    def validate(self) -> None:
+        """Validate static settings; raise ValueError with a clear message."""
+        if self.interval < 1:
+            raise ValueError(f"INTERVAL_SEC must be >= 1, got {self.interval}")
+        if self.max_per_run < 1:
+            raise ValueError(f"MAX_PER_RUN must be >= 1, got {self.max_per_run}")
+        if self.send_interval < 0:
+            raise ValueError(
+                f"SEND_INTERVAL_SEC must be >= 0, got {self.send_interval}")
+        if self.max_attempts < 1:
+            raise ValueError(f"MAX_ATTEMPTS must be >= 1, got {self.max_attempts}")
+        if self.request_timeout < 1:
+            raise ValueError(
+                f"REQUEST_TIMEOUT must be >= 1, got {self.request_timeout}")
+        if self.pansou_retries < 1:
+            raise ValueError(
+                f"PANSOU_RETRIES must be >= 1, got {self.pansou_retries}")
+        if self.stale_sending_minutes < 1:
+            raise ValueError(
+                "STALE_SENDING_MINUTES must be >= 1, "
+                f"got {self.stale_sending_minutes}")
+        if self.ack_max_age_minutes < 1:
+            raise ValueError(
+                f"ACK_MAX_AGE_MINUTES must be >= 1, got {self.ack_max_age_minutes}")
+        if self.ack_lookback < 1:
+            raise ValueError(f"ACK_LOOKBACK must be >= 1, got {self.ack_lookback}")
+        if self.flood_wait_max < 0:
+            raise ValueError(
+                f"FLOOD_WAIT_MAX_SEC must be >= 0, got {self.flood_wait_max}")
+        if self.log_level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError(
+                f"LOG_LEVEL must be one of DEBUG/INFO/WARNING/ERROR/CRITICAL, "
+                f"got {self.log_level!r}")
+        if self.log_format not in {"text", "json"}:
+            raise ValueError(
+                f"LOG_FORMAT must be 'text' or 'json', got {self.log_format!r}")
+
     def validate_for_send(self) -> None:
         missing = []
-        if not self.target_chat:
-            missing.append("TARGET_CHAT")
+        if not self.chats():
+            missing.append("TARGET_CHAT/TARGET_CHATS")
         if not self.session_string and not (self.api_id and self.api_hash):
             missing.append("API_ID/API_HASH (or TELETHON_SESSION)")
         if missing:
@@ -236,11 +444,33 @@ class PansouClient:
                 {"Authorization": f"Bearer {cfg.pansou_token}"}
             )
 
+    def _request(self, method: str, path: str, **kwargs):
+        """HTTP request with retries and exponential backoff on failures."""
+        url = f"{self.cfg.pansou_url}{path}"
+        retries = max(1, self.cfg.pansou_retries)
+        for attempt in range(1, retries + 1):
+            try:
+                if method == "POST":
+                    resp = self.session.post(url, **kwargs)
+                else:
+                    resp = self.session.get(url, **kwargs)
+                if getattr(resp, "status_code", 200) >= 500 and attempt < retries:
+                    raise requests.HTTPError(f"HTTP {resp.status_code}")
+                resp.raise_for_status()
+                return resp
+            except requests.RequestException as exc:
+                if attempt >= retries:
+                    raise
+                delay = min(30.0, 0.5 * (2 ** (attempt - 1)))
+                LOG.warning(
+                    "pansou %s %s failed (attempt %s/%s): %s; retry in %.1fs",
+                    method, path, attempt, retries, exc, delay,
+                )
+                time.sleep(delay)
+        raise RuntimeError("unreachable")  # pragma: no cover
+
     def health(self) -> dict:
-        resp = self.session.get(
-            f"{self.cfg.pansou_url}/api/health", timeout=self.cfg.request_timeout
-        )
-        resp.raise_for_status()
+        resp = self._request("GET", "/api/health", timeout=self.cfg.request_timeout)
         return resp.json()
 
     def search(self, keyword: str) -> list[dict[str, str]]:
@@ -261,12 +491,10 @@ class PansouClient:
                 "include": self.cfg.filter_include,
                 "exclude": self.cfg.filter_exclude,
             }
-        resp = self.session.post(
-            f"{self.cfg.pansou_url}/api/search",
-            json=payload,
+        resp = self._request(
+            "POST", "/api/search", json=payload,
             timeout=self.cfg.request_timeout,
         )
-        resp.raise_for_status()
         data = resp.json()
 
         links: list[dict[str, str]] = []
@@ -295,7 +523,7 @@ def _dedupe(links: Iterable[dict[str, str]]) -> list[dict[str, str]]:
     seen: set[str] = set()
     out: list[dict[str, str]] = []
     for link in links:
-        url = link["url"].strip()
+        url = normalize_url(link["url"])
         if url and url not in seen:
             seen.add(url)
             link["url"] = url
@@ -310,65 +538,144 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+@dataclass
+class Claim:
+    """Result of claiming a link for sending; ``prev`` is the pre-claim row."""
+    prev: dict[str, Any] | None
+
+
 class DedupStore:
     """SQLite-backed link state.
 
+    Primary key is (url, chat_id) so one link can be sent to several chats.
     States:
+        sending  claimed, message is being sent (placeholder against races)
         pending  sent, waiting for the retry window (only when retry enabled)
         done     no more retries (retry disabled, or max attempts reached)
-        failed   reserved for a permanent send failure
+        acked    bot confirmed success (ACK_ENABLED)
+        failed   bot reported failure (ACK_ENABLED), or permanent failure
     """
 
     SCHEMA = """
         CREATE TABLE IF NOT EXISTS sent (
-            url TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            chat_id TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'pending',
             attempts INTEGER NOT NULL DEFAULT 1,
             sent_at TEXT NOT NULL,
             last_attempt_at TEXT,
             keyword TEXT,
-            chat_id TEXT
-        )
+            password TEXT,
+            type TEXT,
+            note TEXT,
+            title_key TEXT,
+            message_id INTEGER,
+            PRIMARY KEY (url, chat_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_sent_status ON sent(status);
+        CREATE INDEX IF NOT EXISTS idx_sent_title ON sent(title_key);
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        );
     """
 
     def __init__(self, path: str):
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(p))
+        self.conn = sqlite3.connect(str(p), timeout=30, isolation_level=None)
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA busy_timeout=30000")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
         self._migrate()
 
+    # -- schema ------------------------------------------------------------
     def _migrate(self) -> None:
-        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(sent)")}
-        if not cols:
-            self.conn.execute(self.SCHEMA)
-            self.conn.commit()
+        info = list(self.conn.execute("PRAGMA table_info(sent)"))
+        if not info:
+            self.conn.executescript(self.SCHEMA)
             return
-        # Old schema (url, sent_at, keyword, chat_id): treat existing rows as
-        # done so an upgrade never re-sends old links.
-        if "status" not in cols:
-            self.conn.execute(
-                "ALTER TABLE sent ADD COLUMN status TEXT NOT NULL DEFAULT 'done'"
-            )
-        if "attempts" not in cols:
-            self.conn.execute(
-                "ALTER TABLE sent ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1"
-            )
-        if "last_attempt_at" not in cols:
-            self.conn.execute("ALTER TABLE sent ADD COLUMN last_attempt_at TEXT")
-            self.conn.execute("UPDATE sent SET last_attempt_at = sent_at")
-        self.conn.commit()
+        cols = {r[1] for r in info}
+        # Columns missing from pre-0.4 databases.
+        for col, ddl in (
+            ("status", "TEXT NOT NULL DEFAULT 'done'"),
+            ("attempts", "INTEGER NOT NULL DEFAULT 1"),
+            ("last_attempt_at", "TEXT"),
+            ("chat_id", "TEXT DEFAULT ''"),
+        ):
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE sent ADD COLUMN {col} {ddl}")
+                if col == "last_attempt_at":
+                    self.conn.execute(
+                        "UPDATE sent SET last_attempt_at = sent_at")
+        info = list(self.conn.execute("PRAGMA table_info(sent)"))
+        pk_cols = [r[1] for r in info if r[5] > 0]
+        if pk_cols != ["url", "chat_id"]:
+            self._rebuild_composite_pk(info)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(sent)")}
+        for col, ddl in (
+            ("password", "TEXT"), ("type", "TEXT"), ("note", "TEXT"),
+            ("title_key", "TEXT"), ("message_id", "INTEGER"),
+        ):
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE sent ADD COLUMN {col} {ddl}")
+        self.conn.executescript(self.SCHEMA)
 
-    def should_skip(self, url: str, max_attempts: int, retry_hours: float
-                    ) -> tuple[bool, str]:
-        row = self.conn.execute(
-            "SELECT status, attempts, last_attempt_at FROM sent WHERE url = ?",
-            (url,),
-        ).fetchone()
-        if row is None:
-            return False, ""
-        status, attempts, last_attempt = row
-        if status in ("done", "failed"):
+    def _rebuild_composite_pk(self, info: list[tuple]) -> None:
+        cols = {r[1] for r in info}
+
+        def pick(name: str, fallback: str) -> str:
+            return name if name in cols else fallback
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.execute(
+                """
+                CREATE TABLE sent_v2 (
+                    url TEXT NOT NULL,
+                    chat_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 1,
+                    sent_at TEXT NOT NULL,
+                    last_attempt_at TEXT,
+                    keyword TEXT,
+                    password TEXT,
+                    type TEXT,
+                    note TEXT,
+                    title_key TEXT,
+                    message_id INTEGER,
+                    PRIMARY KEY (url, chat_id)
+                )
+                """
+            )
+            self.conn.execute(
+                f"""
+                INSERT INTO sent_v2 (url, chat_id, status, attempts, sent_at,
+                                     last_attempt_at, keyword)
+                SELECT url, COALESCE(chat_id, ''),
+                       {pick('status', "'done'")},
+                       {pick('attempts', '1')},
+                       sent_at,
+                       {pick('last_attempt_at', 'sent_at')},
+                       {pick('keyword', 'NULL')}
+                FROM sent
+                """
+            )
+            self.conn.execute("DROP TABLE sent")
+            self.conn.execute("ALTER TABLE sent_v2 RENAME TO sent")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    # -- state helpers -----------------------------------------------------
+    @staticmethod
+    def _skip_reason(status: str, attempts: int, last_attempt: str | None,
+                     max_attempts: int, retry_hours: float) -> tuple[bool, str]:
+        if status in ("done", "acked", "failed"):
             return True, status
+        if status == "sending":
+            return True, "sending"
         if status != "pending":
             return True, f"unknown status {status!r}"
         if attempts >= max_attempts:
@@ -385,58 +692,247 @@ class DedupStore:
                 return True, "pending (waiting)"
         return False, "retry"
 
+    def should_skip(self, url: str, max_attempts: int, retry_hours: float,
+                    chat_id: str | None = None) -> tuple[bool, str]:
+        if chat_id is None:
+            row = self.conn.execute(
+                "SELECT status, attempts, last_attempt_at FROM sent "
+                "WHERE url = ? ORDER BY last_attempt_at DESC LIMIT 1",
+                (url,),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT status, attempts, last_attempt_at FROM sent "
+                "WHERE url = ? AND chat_id = ?",
+                (url, str(chat_id)),
+            ).fetchone()
+        if row is None:
+            return False, ""
+        return self._skip_reason(row[0], row[1], row[2],
+                                 max_attempts, retry_hours)
+
+    def claim(self, url: str, keyword: str, chat_id: str,
+              link: dict[str, str], max_attempts: int, retry_hours: float,
+              dedup_by_title: bool = False) -> Claim | None:
+        """Atomically claim a link for sending.
+
+        Writes a ``sending`` placeholder inside a BEGIN IMMEDIATE transaction.
+        Returns None when the link must be skipped, otherwise a Claim whose
+        ``prev`` snapshot is passed to ``abort`` on send failure.
+        """
+        chat = str(chat_id)
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute(
+                "SELECT status, attempts, last_attempt_at, sent_at, keyword, "
+                "password, type, note, title_key, message_id "
+                "FROM sent WHERE url = ? AND chat_id = ?",
+                (url, chat),
+            ).fetchone()
+            if row is not None:
+                skip, _ = self._skip_reason(
+                    row[0], row[1], row[2], max_attempts, retry_hours)
+                if skip:
+                    self.conn.execute("COMMIT")
+                    return None
+            tkey = title_key(link.get("note", "")) if dedup_by_title else None
+            if tkey:
+                other = self.conn.execute(
+                    "SELECT 1 FROM sent WHERE title_key = ? AND chat_id = ? "
+                    "AND NOT (url = ? AND chat_id = ?) LIMIT 1",
+                    (tkey, chat, url, chat),
+                ).fetchone()
+                if other:
+                    self.conn.execute("COMMIT")
+                    return None
+            now = _now_iso()
+            if row is None:
+                self.conn.execute(
+                    "INSERT INTO sent (url, chat_id, status, attempts, sent_at, "
+                    "last_attempt_at, keyword, password, type, note, title_key) "
+                    "VALUES (?, ?, 'sending', 1, ?, ?, ?, ?, ?, ?, ?)",
+                    (url, chat, now, now, keyword, link.get("password", ""),
+                     link.get("type", ""), link.get("note", ""), tkey),
+                )
+                prev = None
+            else:
+                prev = {
+                    "status": row[0], "attempts": row[1],
+                    "last_attempt_at": row[2], "sent_at": row[3],
+                    "keyword": row[4], "password": row[5], "type": row[6],
+                    "note": row[7], "title_key": row[8], "message_id": row[9],
+                }
+                self.conn.execute(
+                    "UPDATE sent SET status = 'sending', attempts = ?, "
+                    "last_attempt_at = ?, keyword = ?, password = ?, type = ?, "
+                    "note = ?, title_key = ? WHERE url = ? AND chat_id = ?",
+                    (row[1] + 1, now, keyword, link.get("password", ""),
+                     link.get("type", ""), link.get("note", ""),
+                     tkey or row[8], url, chat),
+                )
+            self.conn.execute("COMMIT")
+            return Claim(prev=prev)
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def complete(self, url: str, chat_id: str, retry_enabled: bool,
+                 max_attempts: int, message_id: int | None = None) -> None:
+        """Mark a claimed link as successfully sent."""
+        chat = str(chat_id)
+        row = self.conn.execute(
+            "SELECT attempts FROM sent WHERE url = ? AND chat_id = ?",
+            (url, chat),
+        ).fetchone()
+        attempts = row[0] if row else 1
+        status = "pending" if (retry_enabled and attempts < max_attempts) else "done"
+        self.conn.execute(
+            "UPDATE sent SET status = ?, message_id = COALESCE(?, message_id) "
+            "WHERE url = ? AND chat_id = ?",
+            (status, message_id, url, chat),
+        )
+
+    def abort(self, url: str, chat_id: str, prev: dict[str, Any] | None) -> None:
+        """Undo a claim after a failed send (restore the previous row)."""
+        chat = str(chat_id)
+        if prev is None:
+            self.conn.execute(
+                "DELETE FROM sent WHERE url = ? AND chat_id = ?", (url, chat))
+            return
+        self.conn.execute(
+            "UPDATE sent SET status = ?, attempts = ?, last_attempt_at = ?, "
+            "sent_at = ?, keyword = ?, password = ?, type = ?, note = ?, "
+            "title_key = ?, message_id = ? WHERE url = ? AND chat_id = ?",
+            (prev["status"], prev["attempts"], prev["last_attempt_at"],
+             prev["sent_at"], prev["keyword"], prev["password"], prev["type"],
+             prev["note"], prev["title_key"], prev["message_id"], url, chat),
+        )
+
+    def recover_stale(self, minutes: int, max_attempts: int,
+                      retry_enabled: bool) -> int:
+        """Recover rows stuck in 'sending' (process crashed mid-send)."""
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(minutes=minutes)
+        ).isoformat()
+        rows = self.conn.execute(
+            "SELECT url, chat_id, attempts FROM sent "
+            "WHERE status = 'sending' AND last_attempt_at IS NOT NULL "
+            "AND last_attempt_at < ?",
+            (cutoff,),
+        ).fetchall()
+        for url, chat, attempts in rows:
+            status = (
+                "pending" if (retry_enabled and attempts < max_attempts) else "done"
+            )
+            self.conn.execute(
+                "UPDATE sent SET status = ? WHERE url = ? AND chat_id = ?",
+                (status, url, chat),
+            )
+        return len(rows)
+
     def mark_sent(self, url: str, keyword: str, chat_id: str,
                   max_attempts: int = 3, retry_enabled: bool = False) -> None:
+        """Legacy direct mark (no sending placeholder); kept for tests/API."""
         now = _now_iso()
+        chat = str(chat_id)
         row = self.conn.execute(
-            "SELECT attempts FROM sent WHERE url = ?", (url,)
+            "SELECT attempts FROM sent WHERE url = ? AND chat_id = ?",
+            (url, chat),
         ).fetchone()
         attempts = (row[0] + 1) if row else 1
-        if retry_enabled and attempts < max_attempts:
-            status = "pending"
-        else:
-            status = "done"
+        status = "pending" if (retry_enabled and attempts < max_attempts) else "done"
         if row:
             self.conn.execute(
                 "UPDATE sent SET status = ?, attempts = ?, last_attempt_at = ?, "
-                "keyword = ?, chat_id = ? WHERE url = ?",
-                (status, attempts, now, keyword, str(chat_id), url),
+                "keyword = ?, chat_id = ? WHERE url = ? AND chat_id = ?",
+                (status, attempts, now, keyword, chat, url, chat),
             )
         else:
             self.conn.execute(
-                "INSERT INTO sent (url, status, attempts, sent_at, "
-                "last_attempt_at, keyword, chat_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (url, status, attempts, now, now, keyword, str(chat_id)),
+                "INSERT INTO sent (url, chat_id, status, attempts, sent_at, "
+                "last_attempt_at, keyword) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (url, chat, status, attempts, now, now, keyword),
             )
-        self.conn.commit()
 
-    def mark_failed(self, url: str) -> None:
+    def mark_failed(self, url: str, chat_id: str | None = None) -> None:
+        if chat_id is None:
+            self.conn.execute(
+                "UPDATE sent SET status = 'failed' WHERE url = ?", (url,))
+        else:
+            self.conn.execute(
+                "UPDATE sent SET status = 'failed' WHERE url = ? AND chat_id = ?",
+                (url, str(chat_id)),
+            )
+
+    def mark_acked(self, url: str, chat_id: str) -> None:
         self.conn.execute(
-            "UPDATE sent SET status = 'failed' WHERE url = ?", (url,)
+            "UPDATE sent SET status = 'acked' WHERE url = ? AND chat_id = ?",
+            (url, str(chat_id)),
         )
-        self.conn.commit()
 
     def purge_older_than(self, days: int) -> int:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
         cur = self.conn.execute(
             "DELETE FROM sent WHERE sent_at < ?", (cutoff,)
         )
-        self.conn.commit()
         return cur.rowcount
+
+    def due_retries(self, max_attempts: int, retry_hours: float
+                    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for row in self.conn.execute(
+            "SELECT url, chat_id, status, attempts, last_attempt_at, keyword, "
+            "password, type, note FROM sent WHERE status = 'pending'"
+        ):
+            url, chat, status, attempts, last_attempt, kw, pw, typ, note = row
+            skip, _ = self._skip_reason(
+                status, attempts, last_attempt, max_attempts, retry_hours)
+            if not skip:
+                out.append({
+                    "url": url, "chat_id": chat, "keyword": kw or "",
+                    "password": pw or "", "type": typ or "", "note": note or "",
+                })
+        return out
 
     def retry_candidates(self, max_attempts: int, retry_hours: float
                          ) -> list[str]:
-        out: list[str] = []
-        for (url,) in self.conn.execute(
-            "SELECT url FROM sent WHERE status = 'pending'"
-        ):
-            skip, _ = self.should_skip(url, max_attempts, retry_hours)
-            if not skip:
-                out.append(url)
-        return out
+        return [r["url"] for r in self.due_retries(max_attempts, retry_hours)]
+
+    def ack_pending(self, limit: int = 500) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT url, chat_id, message_id, status, last_attempt_at "
+            "FROM sent WHERE message_id IS NOT NULL "
+            "AND status IN ('done', 'pending') "
+            "ORDER BY last_attempt_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {"url": r[0], "chat_id": r[1], "message_id": r[2], "status": r[3],
+             "last_attempt_at": r[4]}
+            for r in rows
+        ]
 
     def count(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM sent").fetchone()[0]
+
+    def by_keyword(self) -> dict[str, int]:
+        return {
+            (r[0] or ""): r[1]
+            for r in self.conn.execute(
+                "SELECT keyword, COUNT(*) FROM sent GROUP BY keyword")
+        }
+
+    def list_status(self, status: str, limit: int = 10) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT url, chat_id, attempts, last_attempt_at FROM sent "
+            "WHERE status = ? ORDER BY last_attempt_at DESC LIMIT ?",
+            (status, limit),
+        ).fetchall()
+        return [
+            {"url": r[0], "chat_id": r[1], "attempts": r[2],
+             "last_attempt_at": r[3]}
+            for r in rows
+        ]
 
     def stats(self, limit: int = 10) -> dict[str, Any]:
         total = self.count()
@@ -450,24 +946,81 @@ class DedupStore:
             {
                 "url": r[0], "status": r[1], "attempts": r[2],
                 "sent_at": r[3], "last_attempt_at": r[4], "keyword": r[5],
+                "chat_id": r[6], "type": r[7],
             }
             for r in self.conn.execute(
                 "SELECT url, status, attempts, sent_at, last_attempt_at, "
-                "keyword FROM sent ORDER BY last_attempt_at DESC LIMIT ?",
+                "keyword, chat_id, type FROM sent "
+                "ORDER BY last_attempt_at DESC LIMIT ?",
                 (limit,),
             )
         ]
         return {"total": total, "by_status": by_status, "recent": recent}
 
+    # -- meta --------------------------------------------------------------
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        row = self.conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+    def get_meta_int(self, key: str, default: int = 0) -> int:
+        raw = self.get_meta(key)
+        if raw is None:
+            return default
+        try:
+            return int(raw)
+        except ValueError:
+            return default
+
     def close(self) -> None:
         self.conn.close()
+
+
+class _InstanceLock:
+    """Exclusive non-blocking flock on <db_path>.lock (no-op on non-POSIX)."""
+
+    def __init__(self, db_path: str):
+        self.path = f"{db_path}.lock"
+        self.fh: Any = None
+
+    def acquire(self) -> bool:
+        try:
+            import fcntl
+        except ImportError:
+            return True
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self.fh = open(self.path, "w")  # noqa: SIM115 (held for the lock)
+        try:
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            self.fh.close()
+            self.fh = None
+            return False
+
+    def release(self) -> None:
+        if self.fh is not None:
+            try:
+                import fcntl
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            self.fh.close()
+            self.fh = None
 
 
 # --------------------------------------------------------------------------- #
 # telegram sender
 # --------------------------------------------------------------------------- #
 def _make_session(cfg: Config):
-    from telethon.sessions import StringSession, SQLiteSession
+    from telethon.sessions import SQLiteSession, StringSession
 
     if cfg.session_string:
         return StringSession(cfg.session_string)
@@ -496,7 +1049,7 @@ async def _login_finalize(client, cfg: Config) -> None:
         if not cfg.twofa_password:
             raise RuntimeError(
                 "2FA is enabled: fill TWOFA_PASSWORD in .env and run `login` again"
-            )
+            ) from None
         await client.sign_in(password=cfg.twofa_password)
         me = await client.get_me()
     if me is None:
@@ -543,7 +1096,7 @@ async def do_login(cfg: Config) -> None:
                 if not cfg.twofa_password:
                     raise RuntimeError(
                         "2FA is enabled: fill TWOFA_PASSWORD in .env and run `login` again"
-                    )
+                    ) from None
                 await client.sign_in(password=cfg.twofa_password)
             await _login_finalize(client, cfg)
             return
@@ -572,74 +1125,242 @@ async def do_check(cfg: Config) -> None:
         if not await client.is_user_authorized():
             raise RuntimeError("Telegram not authorized, run `login` first")
         me = await client.get_me()
-        entity = await client.get_entity(cfg.target_chat)
-        LOG.info("Telegram OK: user=%s target=%s", me.id, entity.id)
+        for chat in cfg.chats():
+            entity = await client.get_entity(chat)
+            LOG.info("Telegram OK: user=%s target=%s", me.id, entity.id)
+
+
+def _is_flood_wait(exc: BaseException) -> bool:
+    return "FloodWait" in type(exc).__name__
+
+
+def _reply_to_id(msg: Any) -> int | None:
+    rid = getattr(msg, "reply_to_msg_id", None)
+    if rid is None:
+        rt = getattr(msg, "reply_to", None)
+        rid = getattr(rt, "reply_to_msg_id", None) if rt is not None else None
+    return rid
+
+
+async def reconcile_acks(client, cfg: Config, store: DedupStore) -> int:
+    """Match bot replies to our sent messages and update link states."""
+    if not cfg.ack_enabled:
+        return 0
+    tracked: dict[tuple[str, int], dict[str, Any]] = {}
+    for pending in store.ack_pending():
+        tracked[(pending["chat_id"], pending["message_id"])] = pending
+    if not tracked:
+        return 0
+    updated = 0
+    for chat in sorted({c for c, _ in tracked}):
+        try:
+            msgs = await client.get_messages(chat, limit=cfg.ack_lookback)
+        except Exception as exc:
+            LOG.warning("ack fetch failed for %s: %s", chat, exc)
+            continue
+        for msg in msgs or []:
+            rid = _reply_to_id(msg)
+            if rid is None:
+                continue
+            entry = tracked.get((chat, rid))
+            if entry is None:
+                continue
+            text = (getattr(msg, "message", None)
+                    or getattr(msg, "text", None) or "").lower()
+            if any(w in text for w in cfg.ack_failure_words):
+                store.mark_failed(entry["url"], chat)
+                updated += 1
+                LOG.info("ack FAILED: %s", entry["url"])
+            elif any(w in text for w in cfg.ack_success_words):
+                store.mark_acked(entry["url"], chat)
+                updated += 1
+                LOG.info("ack OK: %s", entry["url"])
+    return updated
+
+
+async def _deliver(cfg: Config, store: DedupStore, client, link: dict[str, str],
+                   chat: str, keyword: str, retry_enabled: bool,
+                   stats: dict[str, int], tried: set[tuple[str, str]]) -> bool:
+    """Send one link (or simulate in dry-run). Returns True if sent.
+
+    ``tried`` records (url, chat) pairs already handled in this round so the
+    second pass never re-counts a link that was skipped or failed.
+    """
+    url = link["url"]
+    key = (normalize_url(url), chat)
+    if key in tried:
+        return False
+    tried.add(key)
+    text = build_command(cfg, link)
+
+    if cfg.dry_run:
+        skip, reason = store.should_skip(
+            url, cfg.max_attempts, cfg.pending_retry_hours, chat)
+        if skip:
+            stats["skipped"] += 1
+            LOG.debug("skip (%s): %s", reason, url)
+            return False
+        LOG.info("[DRY_RUN] would send: %s", text)
+        stats["sent"] += 1
+        return True
+
+    claim = store.claim(
+        url, keyword, chat, link, cfg.max_attempts, cfg.pending_retry_hours,
+        dedup_by_title=cfg.dedup_by_title,
+    )
+    if claim is None:
+        stats["skipped"] += 1
+        LOG.debug("skip (already handled): %s", url)
+        return False
+
+    async def _send() -> Any:
+        return await client.send_message(chat, text)
+
+    try:
+        msg = await _send()
+    except Exception as exc:
+        if _is_flood_wait(exc):
+            wait = int(getattr(exc, "seconds", 0) or 0)
+            if wait <= cfg.flood_wait_max:
+                LOG.warning("FloodWait %ss, sleeping then retrying once", wait)
+                await asyncio.sleep(wait)
+                try:
+                    msg = await _send()
+                except Exception as exc2:
+                    store.abort(url, chat, claim.prev)
+                    stats["failed"] += 1
+                    LOG.warning("send FAILED %s: %s", url, exc2)
+                    return False
+            else:
+                store.abort(url, chat, claim.prev)
+                stats["failed"] += 1
+                LOG.warning(
+                    "FloodWait %ss exceeds FLOOD_WAIT_MAX_SEC=%s; giving up "
+                    "this link", wait, cfg.flood_wait_max)
+                return False
+        else:
+            store.abort(url, chat, claim.prev)
+            stats["failed"] += 1
+            LOG.warning("send FAILED %s: %s", url, exc)
+            return False
+
+    store.complete(
+        url, chat, retry_enabled, cfg.max_attempts,
+        message_id=getattr(msg, "id", None),
+    )
+    stats["sent"] += 1
+    LOG.info("sent: %s", url)
+    return True
 
 
 async def run_round(cfg: Config, store: DedupStore,
                     keywords: list[str]) -> dict[str, int]:
-    """One round: search every keyword, send up to MAX_PER_RUN new links."""
-    pansou = PansouClient(cfg)
+    """One round: due retries, then every keyword with fair quotas."""
     stats = {"sent": 0, "skipped": 0, "failed": 0, "searched": 0}
     retry_enabled = cfg.pending_retry_hours > 0
-
-    client_ctx = None
-    if not cfg.dry_run:
-        cfg.validate_for_send()
-        client_ctx = make_client(cfg)
-        await client_ctx.connect()
-        if not await client_ctx.is_user_authorized():
-            raise RuntimeError("Telegram not authorized, run `login` first")
-        await client_ctx.get_entity(cfg.target_chat)  # fail fast on bad chat
-
+    lock = _InstanceLock(cfg.db_path)
+    if not lock.acquire():
+        LOG.info("another round is running (lock held), skip this round")
+        stats["locked"] = 1
+        return stats
     try:
-        for keyword in keywords:
-            LOG.info("searching keyword=%r", keyword)
-            links = pansou.search(keyword)
-            stats["searched"] += len(links)
-            LOG.info("got %s unique links", len(links))
-            for link in links[:20]:
-                LOG.debug("  [%s] %s %s", link["type"], link["url"],
-                          link["password"])
-            for link in links:
-                if stats["sent"] >= cfg.max_per_run:
-                    LOG.info("hit MAX_PER_RUN=%s, stop", cfg.max_per_run)
-                    return stats
-                url = link["url"]
-                skip, reason = store.should_skip(
-                    url, cfg.max_attempts, cfg.pending_retry_hours
-                )
-                if skip:
-                    stats["skipped"] += 1
-                    LOG.debug("skip (%s): %s", reason, url)
-                    continue
-                text = build_command(cfg, link)
-                if cfg.dry_run:
-                    LOG.info("[DRY_RUN] would send: %s", text)
-                    stats["sent"] += 1
-                    continue
+        recovered = store.recover_stale(
+            cfg.stale_sending_minutes, cfg.max_attempts, retry_enabled)
+        if recovered:
+            LOG.info("recovered %s stale 'sending' rows", recovered)
+
+        pansou = PansouClient(cfg)
+        client_ctx = None
+        if not cfg.dry_run:
+            cfg.validate_for_send()
+            client_ctx = make_client(cfg)
+            await client_ctx.connect()
+            if not await client_ctx.is_user_authorized():
+                raise RuntimeError("Telegram not authorized, run `login` first")
+            for chat in cfg.chats():
+                await client_ctx.get_entity(chat)  # fail fast on bad chat
+            if cfg.ack_enabled:
                 try:
-                    await client_ctx.send_message(cfg.target_chat, text)
-                    store.mark_sent(
-                        url, keyword, cfg.target_chat,
-                        max_attempts=cfg.max_attempts,
-                        retry_enabled=retry_enabled,
-                    )
-                    stats["sent"] += 1
-                    LOG.info("sent: %s", url)
-                    if cfg.send_interval > 0:
-                        await asyncio.sleep(cfg.send_interval)
+                    await reconcile_acks(client_ctx, cfg, store)
                 except Exception as exc:
-                    stats["failed"] += 1
-                    LOG.warning("send FAILED %s: %s", url, exc)
+                    LOG.warning("ack reconcile failed: %s", exc)
+        try:
+            tried: set[tuple[str, str]] = set()
+
+            async def _maybe_sleep() -> None:
+                if cfg.send_interval > 0 and not cfg.dry_run:
+                    await asyncio.sleep(cfg.send_interval)
+
+            # 1) retry queue: links that dropped out of search results
+            for item in store.due_retries(cfg.max_attempts,
+                                          cfg.pending_retry_hours):
+                if stats["sent"] >= cfg.max_per_run:
+                    break
+                link = {
+                    "url": item["url"], "password": item["password"],
+                    "type": item["type"], "note": item["note"],
+                }
+                chat = item["chat_id"] or cfg.chat_for_type(link["type"])
+                if await _deliver(cfg, store, client_ctx, link, chat,
+                                  item["keyword"], retry_enabled, stats,
+                                  tried):
+                    await _maybe_sleep()
+
+            # 2) search every keyword, rotating the start for fairness
+            kws = list(keywords)
+            if kws:
+                start = store.get_meta_int("keyword_rotation", 0) % len(kws)
+                rotated = kws[start:] + kws[:start]
+                store.set_meta("keyword_rotation", str((start + 1) % len(kws)))
+            else:
+                rotated = []
+            quota = max(1, cfg.max_per_run // len(rotated)) if rotated else 0
+            results: dict[str, list[dict[str, str]]] = {}
+            for kw in rotated:
+                if stats["sent"] >= cfg.max_per_run:
+                    break
+                LOG.info("searching keyword=%r", kw)
+                links = pansou.search(kw)
+                results[kw] = links
+                stats["searched"] += len(links)
+                LOG.info("got %s unique links", len(links))
+                for link in links[:20]:
+                    LOG.debug("  [%s] %s %s", link["type"], link["url"],
+                              link["password"])
+                sent_kw = 0
+                for link in links:
+                    if stats["sent"] >= cfg.max_per_run or sent_kw >= quota:
+                        break
+                    chat = cfg.chat_for_type(link["type"])
+                    if await _deliver(cfg, store, client_ctx, link, chat, kw,
+                                      retry_enabled, stats, tried):
+                        sent_kw += 1
+                        await _maybe_sleep()
+
+            # 3) leftover budget: second pass over already-fetched results
+            if stats["sent"] < cfg.max_per_run:
+                for kw in rotated:
+                    if stats["sent"] >= cfg.max_per_run:
+                        break
+                    for link in results.get(kw, []):
+                        if stats["sent"] >= cfg.max_per_run:
+                            break
+                        chat = cfg.chat_for_type(link["type"])
+                        if await _deliver(cfg, store, client_ctx, link, chat,
+                                          kw, retry_enabled, stats, tried):
+                            await _maybe_sleep()
+            if stats["sent"] >= cfg.max_per_run:
+                LOG.info("hit MAX_PER_RUN=%s, stop", cfg.max_per_run)
+        finally:
+            if client_ctx is not None:
+                await client_ctx.disconnect()
     finally:
-        if client_ctx is not None:
-            await client_ctx.disconnect()
+        lock.release()
     return stats
 
 
 async def send_alert(cfg: Config, text: str) -> None:
-    """Best-effort alert message to TARGET_CHAT (never raises)."""
+    """Best-effort alert message to the first target chat (never raises)."""
     if cfg.dry_run:
         LOG.info("[DRY_RUN] alert: %s", text)
         return
@@ -650,17 +1371,25 @@ async def send_alert(cfg: Config, text: str) -> None:
             await client.connect()
             if not await client.is_user_authorized():
                 return
-            await client.send_message(cfg.target_chat, text)
+            await client.send_message(cfg.chats()[0], text)
             LOG.info("alert sent: %s", text)
     except Exception as exc:  # never let an alert break the daemon
         LOG.warning("alert send FAILED: %s", exc)
 
 
 async def daemon(cfg: Config, store: DedupStore) -> None:
+    stop = asyncio.Event()
+    try:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, stop.set)
+    except (NotImplementedError, RuntimeError):  # pragma: no cover
+        pass
+
     consecutive_failed = 0
     LOG.info("daemon started: interval=%ss keywords=%s", cfg.interval,
              cfg.keywords)
-    while True:
+    while not stop.is_set():
         failed_round = 0
         try:
             stats = await run_round(cfg, store, cfg.keywords)
@@ -690,7 +1419,11 @@ async def daemon(cfg: Config, store: DedupStore) -> None:
                 )
                 consecutive_failed = 0
 
-        await asyncio.sleep(cfg.interval)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=cfg.interval)
+        except TimeoutError:
+            pass
+    LOG.info("daemon stopping")
 
 
 def do_ping(cfg: Config) -> None:
@@ -698,7 +1431,7 @@ def do_ping(cfg: Config) -> None:
     p = Path(cfg.db_path)
     if not p.is_file():
         raise RuntimeError(f"dedup DB not found: {p}")
-    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=10)
     try:
         conn.execute("SELECT 1").fetchone()
     finally:
@@ -715,12 +1448,53 @@ async def do_status(cfg: Config) -> None:
         data["retry_candidates"] = len(
             store.retry_candidates(cfg.max_attempts, cfg.pending_retry_hours)
         )
+        data["pending"] = store.list_status("pending")
+        data["failed"] = store.list_status("failed")
+        data["by_keyword"] = store.by_keyword()
         print(json.dumps(data, ensure_ascii=False, indent=2))
     finally:
         store.close()
 
 
-async def run(cfg: Config, command: str) -> None:
+async def do_send(cfg: Config, store: DedupStore, url: str,
+                  password: str = "") -> None:
+    """Manually send one link through the same claim/dedup pipeline."""
+    link = {
+        "url": normalize_url(url),
+        "password": password,
+        "type": _guess_type(url),
+        "note": "",
+    }
+    chat = cfg.chat_for_type(link["type"])
+    if not chat:
+        raise ValueError("Missing required config: TARGET_CHAT/TARGET_CHATS")
+    stats = {"sent": 0, "skipped": 0, "failed": 0, "searched": 0}
+    tried: set[tuple[str, str]] = set()
+    if cfg.dry_run:
+        await _deliver(cfg, store, None, link, chat, "manual",
+                       False, stats, tried)
+    else:
+        cfg.validate_for_send()
+        client = make_client(cfg)
+        await client.connect()
+        try:
+            if not await client.is_user_authorized():
+                raise RuntimeError("Telegram not authorized, run `login` first")
+            await client.get_entity(chat)
+            await _deliver(cfg, store, client, link, chat, "manual",
+                           False, stats, tried)
+        finally:
+            await client.disconnect()
+    if stats["sent"]:
+        print(f"sent: {link['url']}")
+    elif stats["skipped"]:
+        print(f"skipped (already sent): {link['url']}")
+    else:
+        raise RuntimeError(f"send failed: {link['url']}")
+
+
+async def run(cfg: Config, command: str, extra: list[str] | None = None) -> None:
+    extra = extra or []
     if command == "sendcode":
         await do_send_code(cfg)
         return
@@ -747,6 +1521,12 @@ async def run(cfg: Config, command: str) -> None:
 
     store = DedupStore(cfg.db_path)
     try:
+        if command == "send":
+            if not extra:
+                raise ValueError("usage: bridge.py send <url> [password]")
+            await do_send(cfg, store, extra[0],
+                          extra[1] if len(extra) > 1 else "")
+            return
         if not cfg.keywords:
             raise ValueError("KEYWORDS is required for once/daemon")
         if command == "once":
@@ -759,6 +1539,34 @@ async def run(cfg: Config, command: str) -> None:
         store.close()
 
 
+class _JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        data = {
+            "ts": datetime.fromtimestamp(
+                record.created, timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "msg": record.getMessage(),
+        }
+        if record.exc_info:
+            data["exc"] = self.formatException(record.exc_info)
+        return json.dumps(data, ensure_ascii=False)
+
+
+def _setup_logging(cfg: Config) -> None:
+    handler = logging.StreamHandler(sys.stderr)
+    if cfg.log_format == "json":
+        handler.setFormatter(_JsonFormatter())
+    else:
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.basicConfig(
+        level=getattr(logging, cfg.log_level, logging.INFO),
+        handlers=[handler],
+        force=True,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -766,18 +1574,21 @@ def main() -> int:
         nargs="?",
         default="daemon",
         choices=["sendcode", "login", "check", "search", "once", "daemon",
-                 "status", "ping"],
+                 "send", "status", "ping"],
     )
+    parser.add_argument("extra", nargs="*",
+                        help="extra args (send: <url> [password])")
     args = parser.parse_args()
     load_env_file()
-    cfg = Config.from_env()
-    logging.basicConfig(
-        level=getattr(logging, cfg.log_level, logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        stream=sys.stderr,
-    )
     try:
-        asyncio.run(run(cfg, args.command))
+        cfg = Config.from_env()
+    except ValueError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 2
+    _setup_logging(cfg)
+    try:
+        cfg.validate()
+        asyncio.run(run(cfg, args.command, args.extra))
     except (ValueError, RuntimeError) as exc:
         LOG.error("%s", exc)
         return 2

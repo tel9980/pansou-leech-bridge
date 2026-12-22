@@ -1,0 +1,51 @@
+# Changelog
+
+## v0.5.0 — 2026-12-22
+
+### 正确性（P0）
+- 发送改为「先抢占再发送」：SQLite 事务（`BEGIN IMMEDIATE`）写入 `sending` 占位，
+  成功后改 `done`/`pending`，失败回滚；进程崩溃后残留的 `sending` 超过
+  `STALE_SENDING_MINUTES` 自动回收。
+- 同一时刻只允许一个轮次运行（`<db_path>.lock` + `fcntl.flock`），并发的 `once`
+  或 cron 重叠不会再重复发送。
+- SQLite 开启 WAL、`busy_timeout=30s`、`synchronous=NORMAL`。
+- 真正的重试队列：库里保存 `url/password/type/note`，每轮开头先处理到期的
+  `pending` 记录，链接即使从搜索结果里消失也能重试（最多 `MAX_ATTEMPTS` 次）。
+- 关键词公平：每轮轮转起点（`meta.keyword_rotation`），每个关键词有基础配额
+  `max(1, MAX_PER_RUN // 关键词数)`，剩余预算再补发，避免第一个关键词吃满预算。
+
+### 功能（P1）
+- 优雅退出：daemon 捕获 SIGTERM/SIGINT，等当前轮结束再退出；compose 增加
+  `stop_grace_period: 60s`。
+- 配置校验（`Config.validate()`）：数值范围、日志级别/格式、模板占位符等错误
+  启动即报，退出码 2。
+- bot 回执闭环（可选，`ACK_ENABLED=true`）：记录发送的 `message_id`，每轮读取
+  目标 chat 最近消息，按回复关系把链接标为 `acked`/`failed`。
+- 多目标 chat（`TARGET_CHATS`）与按网盘类型路由（`ROUTE_BY_TYPE`）；去重表主键
+  改为 `(url, chat_id)`。
+- 跨网盘同片去重（`DEDUP_BY_TITLE=true`，同一 chat 内按归一化标题去重）。
+- URL 归一化：去掉 `utm_*`、`from`、`spm` 等跟踪参数与末尾斜杠。
+- pansou 请求失败重试 + 指数退避（`PANSOU_RETRIES`）；Telegram `FloodWait`
+  在 `FLOOD_WAIT_MAX_SEC` 内自动等待重试一次，超过则放弃该链接。
+- 手动补发命令 `send <url> [password]`；`status` 输出增加 pending/failed 列表、
+  待重试数、按关键词统计。
+- 自动清理过期记录（`DEDUP_TTL_DAYS`）；连续失败告警（`ALERT_AFTER_FAILED_ROUNDS`）。
+
+### 工程（P2）
+- 支持 `<NAME>_FILE` 形式注入敏感配置（Docker secrets）。
+- `LOG_FORMAT=json` 输出 JSON 行日志。
+- 测试扩展到 54 个，覆盖率约 71%（CI 门槛 65%）；新增 ruff、mypy 检查与配置
+  （`pyproject.toml`）。
+- Dependabot（pip / github-actions / docker）；CI 增加 Trivy 文件系统扫描。
+- 镜像基础镜像升级到 `python:3.12-slim`；CI 使用 Python 3.12。
+- 推送 `v*` tag 时自动创建 GitHub Release（`softprops/action-gh-release`）。
+- 旧版去重库自动迁移（补列、重建复合主键，老记录保持 `done`）。
+
+## v0.4.0
+- 去重库增加 `status/attempts/last_attempt_at`；`pending` 重试窗口、`MAX_ATTEMPTS`。
+- 新增 `status`、`ping` 命令；Docker `HEALTHCHECK`。
+- 测试套件（pytest）、Dockerfile/compose 加固（read_only、cap_drop 等）。
+- GitHub Actions 多架构镜像构建（amd64 + arm64）。
+
+## v0.3.0 及更早
+- 基础功能：pansou 搜索 → Telegram 发 `/mirror`，SQLite 去重，`sendcode`/`login`/`check`/`search`/`once`/`daemon`。

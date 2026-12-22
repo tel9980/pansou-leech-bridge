@@ -51,13 +51,16 @@ pansou /api/search ──> bridge ──"/mirror <url>"──> Telegram chat ─
 
 每一轮（命令 `once`，或 `daemon` 的一次循环）：
 
-1. `POST {PANSOU_URL}/api/search`，body 含 `kw`、`res`、`src`、`refresh` 及可选的 `channels`/`plugins`/`cloud_types`/`filter`。
-2. 从返回的两处结构提取链接：`merged_by_type[类型][].url` 与 `results[].links[].url`，合并后按 URL 去重。
-3. 逐条查 SQLite 去重库 `sent` 表，跳过已发链接（状态 `done`，或 `pending` 且还在重试窗口内）。
-4. 通过 Telethon 用户会话，向 `TARGET_CHAT` 发送 `{BOT_COMMAND} <url>`（默认 `/mirror <url>`；可用 `BOT_COMMAND_TEMPLATE` 自定义，见下），每条之间间隔 `SEND_INTERVAL_SEC` 秒，达到 `MAX_PER_RUN` 条即停。
-5. 发送成功后把 URL 记入去重库；失败则计数并继续下一条，不中断整轮，失败的链接不记录、下一轮会再试。
+1. `POST {PANSOU_URL}/api/search`（失败自动重试 `PANSOU_RETRIES` 次，指数退避），body 含 `kw`、`res`、`src`、`refresh` 及可选的 `channels`/`plugins`/`cloud_types`/`filter`。
+2. 从返回的两处结构提取链接：`merged_by_type[类型][].url` 与 `results[].links[].url`，合并后按归一化 URL 去重（去掉 `utm_*`、`from` 等跟踪参数与末尾斜杠）。
+3. 先处理**到期重试队列**：`pending` 且超过 `PENDING_RETRY_HOURS` 的记录，即使已从搜索结果消失也会重发（最多 `MAX_ATTEMPTS` 次）。
+4. **关键词轮转**：每轮把 `KEYWORDS` 的起点后移一位；每个关键词先发 `max(1, MAX_PER_RUN // 关键词数)` 条，第一轮没花完的预算再按顺序补发，避免第一个关键词吃满预算。
+5. 每条链接先在一个事务里写 `sending` 占位（`BEGIN IMMEDIATE` + `fcntl.flock` 进程锁），抢到才发送，发完改成 `done`/`pending`；发送失败则回滚占位，下一轮会再试。并发的 `once` 或容器中途重启不会重复发送同一条。
+6. 通过 Telethon 用户会话，向目标 chat 发送 `{BOT_COMMAND} <url>`（默认 `/mirror <url>`；可用 `BOT_COMMAND_TEMPLATE` 自定义），每条之间间隔 `SEND_INTERVAL_SEC` 秒，达到 `MAX_PER_RUN` 条即停。
+7. 遇到 Telegram `FloodWait`：等待秒数不超过 `FLOOD_WAIT_MAX_SEC` 时 sleep 后重试一次，超过则放弃该链接（不记入去重库）。
+8. 可选回执闭环（`ACK_ENABLED=true`）：每轮读取目标 chat 最近 `ACK_LOOKBACK` 条消息，按「回复的是哪条命令」把状态改成 `acked` 或 `failed`。
 
-`daemon` 模式下按 `INTERVAL_SEC` 秒循环，每轮遍历 `KEYWORDS` 里的全部关键词，`MAX_PER_RUN` 是整轮共享的发送预算。
+`daemon` 模式下按 `INTERVAL_SEC` 秒循环，每轮遍历 `KEYWORDS` 里的全部关键词，`MAX_PER_RUN` 是整轮共享的发送预算；收到 SIGTERM/SIGINT 会等当前轮结束再退出。连续 `ALERT_AFTER_FAILED_ROUNDS` 轮有失败会往目标 chat 发一条告警；`DEDUP_TTL_DAYS > 0` 时每轮结束后清理过期记录。
 
 ---
 
@@ -72,7 +75,7 @@ pansou /api/search ──> bridge ──"/mirror <url>"──> Telegram chat ─
 | Telegram 用户账号 | 用于 `login` 生成会话；需能访问目标 chat | ✅ |
 | 代理 | 国内直连 Telegram 通常不通，需 SOCKS5/HTTP 代理 | 视网络环境 |
 | pansou JWT | pansou 开启 `AUTH_ENABLED` 时才需要 `PANSOU_TOKEN` | 视 pansou 配置 |
-| Docker / Python 3.10+ | 二选一；Docker 最省事 | ✅ |
+| Docker / Python 3.11+ | 二选一；Docker 最省事（镜像基于 Python 3.12） | ✅ |
 
 > 如果你的目标是「搬运到 Telegram 而不是网盘」，在 mirror-leech-bot 里设 `DEFAULT_UPLOAD="tg"` 和 `LEECH_DUMP_CHAT=<目标 chat id>`，并把本项目的 `BOT_COMMAND` 改为 `/leech`。具体见文末 C 方案教程。
 
@@ -189,7 +192,8 @@ INFO bridge: round done: sent=10 skipped=2 failed=0
 | `search` | 逐个关键词调用 pansou，把结果以 JSON 打印到 stdout | ❌ |
 | `once` | 跑一轮：搜索 → 去重 → 发送，然后退出（适合 cron / GitHub Actions 定时任务） | ✅ |
 | `daemon` | 每 `INTERVAL_SEC` 秒跑一轮，每轮遍历全部关键词，常驻（Docker 默认命令） | ✅ |
-| `status` | 打印去重库统计（总数、各状态数量、最近记录、DB 大小、待重试条数）的 JSON | ❌ |
+| `send <url> [password]` | 手动补发一条链接：走同一套 claim/去重流程，已发过会提示 skipped | ✅ |
+| `status` | 打印去重库统计（总数、各状态数量、最近记录、DB 大小、待重试条数、pending/failed 列表、按关键词统计）的 JSON | ❌ |
 | `ping` | 只读探测去重库是否可访问，成功打印 `PONG`；Docker `HEALTHCHECK` 用它 | ❌ |
 
 ```bash
@@ -199,7 +203,7 @@ docker run --rm --env-file .env ghcr.io/tel9980/pansou-leech-bridge:latest <命�
 
 退出码：`0` 成功，`2` 配置缺失或运行错误，`130` 用户中断（Ctrl+C）。
 
-> `daemon` 中某一轮搜索或发送失败不会让进程退出，会记录错误日志并在 `INTERVAL_SEC` 后继续下一轮。
+> `daemon` 中某一轮搜索或发送失败不会让进程退出，会记录错误日志并在 `INTERVAL_SEC` 后继续下一轮；进程收到 SIGTERM/SIGINT 会等当前轮发送完再退出，不会把半条链接留在 `sending` 状态（万一被 kill -9，超过 `STALE_SENDING_MINUTES` 的 `sending` 记录会在下一轮自动回收）。
 
 ---
 
@@ -223,12 +227,15 @@ docker run --rm --env-file .env ghcr.io/tel9980/pansou-leech-bridge:latest <命�
 | `RES` | `merge` | pansou 结果模式，默认合并 |
 | `REFRESH` | `false` | 是否让 pansou 刷新搜索结果 |
 | `REQUEST_TIMEOUT` | `60` | pansou HTTP 请求超时（秒） |
+| `PANSOU_RETRIES` | `3` | pansou 请求失败/5xx 时的重试次数（指数退避，单次最多等 30 秒） |
 
 ### Telegram 发送
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `TARGET_CHAT` | 空 | 发命令的目标 chat id（`-100` 开头），发送类命令必填 |
+| `TARGET_CHATS` | 空 | 多个目标 chat，逗号分隔（与 `TARGET_CHAT` 二选一，优先用它）；同一条链接会分别发到每个 chat |
+| `ROUTE_BY_TYPE` | 空 | 按网盘类型路由，如 `baidu:-100111,quark:-100222`；未列出的类型发到第一个目标 chat |
 | `BOT_COMMAND` | `/mirror` | `/mirror` = 搬运到网盘；`/leech` = 下载并上传到 Telegram |
 | `BOT_COMMAND_TEMPLATE` | 空 | 自定义发送内容模板，如 `/mirror {url} {password}`；可用占位符 `{command}` `{url}` `{password}` `{type}` `{note}`。留空则发送 `{BOT_COMMAND} <url>` |
 | `API_ID` / `API_HASH` | 空 | my.telegram.org 应用凭据；`sendcode`/`login` 与文件会话必需 |
@@ -253,12 +260,23 @@ docker run --rm --env-file .env ghcr.io/tel9980/pansou-leech-bridge:latest <命�
 | `ALERT_AFTER_FAILED_ROUNDS` | `3` | `daemon` 连续失败这么多轮后向 `TARGET_CHAT` 发一条告警；`0` = 关闭 |
 | `DB_PATH` | `./data/bridge.db` | SQLite 去重库路径 |
 | `PROXY` | 空 | `socks5://host:port`、`socks5h://...` 或 `http://host:port`；`socks5h` 自动按 `socks5` 处理 |
-| `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
+| `DEDUP_BY_TITLE` | `false` | `true` 时同一 chat 内按标题归一化去重（跨网盘同片只发一次），标题取 pansou 的 `note` |
+| `STALE_SENDING_MINUTES` | `30` | 超过这么多分钟仍是 `sending` 的记录，下一轮自动回收为 `pending`/`done` |
+| `FLOOD_WAIT_MAX_SEC` | `300` | Telegram FloodWait 超过这个秒数就放弃该链接，不自动等待 |
+| `ACK_ENABLED` | `false` | 开启 bot 回执识别：读取目标 chat 最近消息，按回复关系把链接标成 `acked`/`failed` |
+| `ACK_SUCCESS_WORDS` | 见下 | 回执里出现这些词之一判成功（逗号分隔）；默认 `任务已加入队列,开始下载,已完成,上传成功,保存成功,queued,started,completed,success` |
+| `ACK_FAILURE_WORDS` | 见下 | 回执里出现这些词之一判失败；默认 `失败,错误,error,failed` |
+| `ACK_LOOKBACK` | `100` | 回执识别每轮读取每个 chat 最近多少条消息 |
+| `ACK_MAX_AGE_MINUTES` | `120` | 预留（当前版本未使用，回执只看最近 `ACK_LOOKBACK` 条） |
+| `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` / `CRITICAL` |
+| `LOG_FORMAT` | `text` | `text` 人类可读；`json` 输出 JSON 行（适合 Loki/ELK 采集） |
 | `ENV_FILE` | `.env` | 自定义 `.env` 文件路径 |
+
+> **敏感配置用文件注入**：`PANSOU_TOKEN`、`API_HASH`、`PHONE`、`LOGIN_CODE`、`PHONE_HASH`、`TWOFA_PASSWORD`、`TELETHON_SESSION` 都支持写成 `<变量名>_FILE=/path/to/secret`（Docker secrets / K8s Secret 挂载），文件内容会去掉首尾空白后作为变量值；此时不需要在 `.env` 里写明文。
 
 > **关于提取码**：默认只发 `{BOT_COMMAND} <url>`，pansou 结果里的 `password` 不会自动拼进去。需要把提取码一起发给 bot 时，用 `BOT_COMMAND_TEMPLATE` 自定义，例如 `BOT_COMMAND_TEMPLATE=/mirror {url} {password}`（你的 bot 需支持该格式）。
 >
-> **关于重试**：Telegram 发送成功只代表「命令已发出」，不代表 bot 真的搬运成功（bot 不会回执）。默认 `PENDING_RETRY_HOURS=0` 不重发，避免同一条链接被重复下载；如果你接受重复风险、更怕漏搬，可设 `PENDING_RETRY_HOURS=6`、`MAX_ATTEMPTS=2`。
+> **关于重试**：Telegram 发送成功只代表「命令已发出」，不代表 bot 真的搬运成功。默认 `PENDING_RETRY_HOURS=0` 不重发，避免同一条链接被重复下载；如果你接受重复风险、更怕漏搬，可设 `PENDING_RETRY_HOURS=6`、`MAX_ATTEMPTS=2`。想彻底闭环，打开 `ACK_ENABLED=true` 让 bridge 读 bot 的回复来判断成功/失败。
 
 ---
 
@@ -319,33 +337,62 @@ PROXY=socks5://user:pass@127.0.0.1:1080
 
 代理同时作用于 pansou 请求和 Telegram 会话；地址要写容器可访问的 IP（别写 `127.0.0.1` 除非使用 host 网络）。
 
+### 7.6 多个群 / 按网盘类型分流
+
+```ini
+TARGET_CHATS=-1001111111111,-1002222222222
+ROUTE_BY_TYPE=baidu:-1001111111111,quark:-1002222222222
+```
+
+百度链接发到第一个群，夸克链接发到第二个群，其他类型发到 `TARGET_CHATS` 的第一个。不配 `ROUTE_BY_TYPE` 时，每条链接会分别发到每个目标 chat。
+
+### 7.7 开启 bot 回执闭环
+
+```ini
+ACK_ENABLED=true
+# 可选：自定义成功/失败关键词
+# ACK_SUCCESS_WORDS=任务已加入队列,开始下载,已完成,上传成功,queued,started,completed
+# ACK_FAILURE_WORDS=失败,错误,error,failed
+```
+
+开启后每轮会读取目标 chat 最近 `ACK_LOOKBACK` 条消息，bot 回复在命令消息上时：命中成功词 → `acked`，命中失败词 → `failed`。需要 bot 的回复是「回复」命令消息（带 reply 关系）而不是普通发言。
+
 ---
 
 ## 8. 运维：去重库、日志、升级
 
 ### 去重库
 
-SQLite 文件默认在 `./data/bridge.db`，表结构：
+SQLite 文件默认在 `./data/bridge.db`（WAL 模式，`busy_timeout=30s`），主键是 `(url, chat_id)`，同一条链接可以发到多个 chat：
 
 ```sql
 CREATE TABLE sent (
-    url TEXT PRIMARY KEY,
-    status TEXT NOT NULL DEFAULT 'pending',  -- pending / done / failed
+    url TEXT NOT NULL,
+    chat_id TEXT NOT NULL DEFAULT '',   -- 目标 chat；老库升级后为空串
+    status TEXT NOT NULL DEFAULT 'pending',  -- sending / pending / done / acked / failed
     attempts INTEGER NOT NULL DEFAULT 1,
     sent_at TEXT NOT NULL,     -- 首次发送时间（UTC ISO）
-    last_attempt_at TEXT,      -- 最近一次发送时间
+    last_attempt_at TEXT,      -- 最近一次尝试时间
     keyword TEXT,
-    chat_id TEXT
+    password TEXT,             -- pansou 给的提取码，重试时不再依赖搜索结果
+    type TEXT,                 -- baidu / quark / aliyun ...
+    note TEXT,                 -- pansou 给的标题，用于 DEDUP_BY_TITLE
+    title_key TEXT,            -- 归一化标题
+    message_id INTEGER,        -- 发出去的 Telegram 消息 id，回执匹配用
+    PRIMARY KEY (url, chat_id)
 );
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);  -- 关键词轮转位置等
 ```
 
 状态含义：
 
-- `pending`：已发送，但还没到重试窗口或还没用完 `MAX_ATTEMPTS`；仅当 `PENDING_RETRY_HOURS > 0` 时出现。
+- `sending`：已抢占、正在发送的占位；正常情况下立刻变成 `done`/`pending`，只有进程崩溃才会残留（超过 `STALE_SENDING_MINUTES` 自动回收）。
+- `pending`：已发送，等待重试窗口；仅当 `PENDING_RETRY_HOURS > 0` 时出现。
 - `done`：不再发送（已成功且不重试，或重试次数用完）。
-- `failed`：预留状态，当前版本不会写入。
+- `acked`：bot 回复确认成功（`ACK_ENABLED=true`）。
+- `failed`：bot 回复失败（`ACK_ENABLED=true`）；或预留的永久失败。
 
-旧版本升级上来的数据库会自动迁移：老记录一律标为 `done`，不会被重复发送。
+旧版本升级上来的数据库会自动迁移：自动补列、把主键从 `url` 重建为 `(url, chat_id)`，老记录一律标为 `done`，不会被重复发送。
 
 查看已发送数量与最近记录（`status` 命令直接输出 JSON）：
 
@@ -356,6 +403,14 @@ sqlite3 data/bridge.db "SELECT sent_at, keyword, url FROM sent ORDER BY sent_at 
 ```
 
 想让某批链接重发：删除对应行（或 `DELETE FROM sent;` 清空全部）。**清空前先停容器**，避免并发写锁。
+
+`send` 命令可以手动补发一条链接（走同一套去重逻辑，已发过的会提示 skipped）：
+
+```bash
+docker compose run --rm bridge send "https://pan.baidu.com/s/xxxx"
+```
+
+手动把某条记录改成 `pending` 可以让它重新进入重试队列（需要 `PENDING_RETRY_HOURS > 0`），或直接删掉它。
 
 ### 日志
 
@@ -408,10 +463,12 @@ python3 bridge.py daemon          # 或 once
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
-pytest -q
+ruff check bridge.py tests conftest.py     # 代码风格
+mypy bridge.py                              # 类型检查
+pytest -q --cov=bridge --cov-report=term-missing   # 单元测试 + 覆盖率
 ```
 
-CI（GitHub Actions）每次推送与 PR 都会先跑测试，通过后才构建镜像。
+CI（GitHub Actions）每次推送与 PR 都会先跑 ruff、mypy、pytest（覆盖率门槛 65%）和 Trivy 扫描，通过后才构建镜像；推 `v*` tag 时还会自动生成 GitHub Release。依赖更新由 Dependabot 每周提 PR。
 
 ---
 

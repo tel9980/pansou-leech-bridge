@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.7.1 — 2026-12-22
+
+- `sendcode` 会说明验证码发到了哪里（Telegram App / 短信 / 语音），不再只说「已发送」；
+  新增 `SENDCODE_FORCE_SMS=true` 强制走短信。
+
+
 ## v0.7.0 — 2026-12-22
 
 ### 可靠性

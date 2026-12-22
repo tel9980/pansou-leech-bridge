@@ -57,6 +57,17 @@ async def _login_finalize(client, cfg: Config) -> None:
     print("=== END ===\n")
 
 
+_CODE_TARGETS = {
+    "SentCodeTypeApp": "已登录的 Telegram 客户端（聊天列表里的「Telegram」官方会话）",
+    "SentCodeTypeSms": "短信",
+    "SentCodeTypeCall": "电话语音",
+    "SentCodeTypeFlashCall": "未接来电",
+    "SentCodeTypeMissedCall": "未接来电",
+    "SentCodeTypeFragmentSms": "短信",
+    "SentCodeTypeEmailCode": "邮箱",
+}
+
+
 async def do_send_code(cfg: Config) -> None:
     """Step 1 of non-interactive login: request a Telegram login code."""
     if not (cfg.api_id and cfg.api_hash and cfg.phone):
@@ -64,9 +75,17 @@ async def do_send_code(cfg: Config) -> None:
     client = _pb.make_client(cfg)
     async with client:
         await client.connect()
-        sent = await client.send_code_request(cfg.phone)
-        LOG.info("Code sent to %s; fill LOGIN_CODE in .env, then run `login`",
-                 cfg.phone)
+        sent = await client.send_code_request(
+            cfg.phone, force_sms=cfg.sendcode_force_sms)
+        kind = type(getattr(sent, "type", None)).__name__
+        target = _CODE_TARGETS.get(kind, kind)
+        LOG.info(
+            "Code sent to %s via %s; fill LOGIN_CODE in .env, then run `login`",
+            cfg.phone, target)
+        if kind == "SentCodeTypeApp" and not cfg.sendcode_force_sms:
+            LOG.info(
+                "验证码发到了已登录的 Telegram 客户端（不是短信）。"
+                "若确实收不到短信，可设 SENDCODE_FORCE_SMS=true 再跑一次 sendcode")
         print(f"PHONE_HASH={sent.phone_hash}  # fill into .env PHONE_HASH")
 
 

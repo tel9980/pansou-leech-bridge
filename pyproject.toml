@@ -1,6 +1,6 @@
 [project]
 name = "pansou-leech-bridge"
-version = "0.7.0"
+version = "0.7.1"
 description = "pansou -> mirror-leech-telegram-bot bridge"
 requires-python = ">=3.11"
 dependencies = [

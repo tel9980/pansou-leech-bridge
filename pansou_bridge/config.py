@@ -280,6 +280,7 @@ class Config:
     login_code: str = ""
     phone_hash: str = ""
     twofa_password: str = ""
+    sendcode_force_sms: bool = False
     session_string: str = ""
     session_path: str = "./data/bridge"
     db_path: str = "./data/bridge.db"
@@ -379,6 +380,7 @@ class Config:
             login_code=_env("LOGIN_CODE"),
             phone_hash=_env("PHONE_HASH"),
             twofa_password=_env("TWOFA_PASSWORD"),
+            sendcode_force_sms=_bool(_value("SENDCODE_FORCE_SMS")),
             session_string=_env("TELETHON_SESSION"),
             session_path=_value("SESSION_PATH") or "./data/bridge",
             db_path=_value("DB_PATH") or "./data/bridge.db",

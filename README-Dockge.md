@@ -190,7 +190,8 @@ A：只需要找上面那张表里的关键词（`got`、`sent`、`round done`�
 A：Docker 容器里的 `127.0.0.1` 指的是容器自己，不是你的电脑/NAS。必须填局域网 IP（浏览器能打开的那个地址）。
 
 **Q：Telegram 验证码一直收不到？**
-A：① 手机号要带国家码（如 `+86138...`）；② 代理 `PROXY` 要填对且是容器能访问的；③ 重跑 sendcode 前先把容器 Stop 再 Start。
+A：先看**你手机上已登录的 Telegram App**——如果你这个手机号本来就在用 Telegram，验证码默认会作为「Telegram」官方账号的一条消息发到 App 里，**不是短信**，去聊天列表找名叫「Telegram」的会话（有的客户端会显示「登录代码」）。日志里会写明验证码发到了哪里。
+还是收不到：① 手机号要带国家码（如 `+86138...`）；② 代理 `PROXY` 要填对且是容器能访问的；③ 在 environment 里加 `SENDCODE_FORCE_SMS: "true"`，Save → 把命令改回 `sendcode` 再 Start 一次，强制走短信；④ 重跑 sendcode 前先把容器 Stop 再 Start。
 
 **Q：bot 收到命令但不干活？**
 A：去 bot 那个群手动发一条 `/mirror https://pan.baidu.com/s/xxx` 试试。如果手动都不行，是 bot 没配好（检查 bot 的 `OWNER_ID`、是否被封），跟本工具无关。

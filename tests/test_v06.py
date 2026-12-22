@@ -711,9 +711,10 @@ class FakeLoginClient(FakeClient):
         self.code_requests = []
         self.started = False
 
-    async def send_code_request(self, phone):
-        self.code_requests.append(phone)
-        return SimpleNamespace(phone_hash="PH")
+    async def send_code_request(self, phone, force_sms=False):
+        self.code_requests.append((phone, force_sms))
+        return SimpleNamespace(phone_hash="PH",
+                               type=SimpleNamespace())
 
     async def sign_in(self, **kw):
         self.sign_ins.append(kw)
@@ -737,8 +738,26 @@ def test_do_send_code(monkeypatch, capsys):
     fake = FakeLoginClient()
     monkeypatch.setattr(bridge, "make_client", lambda cfg: fake)
     asyncio.run(bridge.do_send_code(cfg))
-    assert fake.code_requests == ["+8613800000000"]
+    assert fake.code_requests == [("+8613800000000", False)]
     assert "PHONE_HASH=PH" in capsys.readouterr().out
+
+
+def test_do_send_code_force_sms_and_target(monkeypatch, capsys, caplog):
+    class SentCodeTypeSms:
+        pass
+
+    class SmsClient(FakeLoginClient):
+        async def send_code_request(self, phone, force_sms=False):
+            self.code_requests.append((phone, force_sms))
+            return SimpleNamespace(phone_hash="PH", type=SentCodeTypeSms())
+
+    cfg = _cfg(phone="+8613800000000", sendcode_force_sms=True)
+    fake = SmsClient()
+    monkeypatch.setattr(bridge, "make_client", lambda cfg: fake)
+    with caplog.at_level("INFO", logger="bridge"):
+        asyncio.run(bridge.do_send_code(cfg))
+    assert fake.code_requests == [("+8613800000000", True)]
+    assert "短信" in caplog.text
 
 
 def test_do_login_non_interactive(monkeypatch, capsys):

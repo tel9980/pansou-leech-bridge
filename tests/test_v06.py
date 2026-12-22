@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-import bridge
+import pansou_bridge as bridge
 
 
 class FakeMsg:
@@ -631,7 +631,7 @@ def test_daemon_reuses_client_alerts_and_recovers(monkeypatch, tmp_path):
            RuntimeError("boom"), RuntimeError("boom"), None]
     state = {"n": 0}
 
-    async def fake_round(cfg, store, kws, client=None):
+    async def fake_round(cfg, store, kws, client=None, cache=None):
         assert client is fake
         i = state["n"]
         state["n"] += 1
@@ -687,7 +687,7 @@ def test_daemon_dry_run_no_client(monkeypatch, tmp_path):
 
     monkeypatch.setattr(bridge.asyncio, "get_running_loop", lambda: FakeLoop())
 
-    async def fake_round(cfg, store, kws, client=None):
+    async def fake_round(cfg, store, kws, client=None, cache=None):
         assert client is None
         callbacks[signal.SIGINT]()
         return {"sent": 0, "skipped": 0, "failed": 0, "searched": 0}
@@ -974,7 +974,7 @@ def test_main_success_and_errors(monkeypatch):
     monkeypatch.setattr(bridge, "load_config_file", lambda: None)
     monkeypatch.setattr(bridge, "_setup_logging", lambda cfg: None)
 
-    async def ok_run(cfg, command, extra):
+    async def ok_run(cfg, command, extra, show_url=False):
         return None
 
     monkeypatch.setattr(bridge, "run", ok_run)
@@ -989,13 +989,13 @@ def test_main_success_and_errors(monkeypatch):
     monkeypatch.setattr(bridge.Config, "from_env",
                         classmethod(lambda cls: bridge.Config()))
 
-    async def runtime_error(cfg, command, extra):
+    async def runtime_error(cfg, command, extra, show_url=False):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(bridge, "run", runtime_error)
     assert bridge.main() == 2
 
-    async def interrupted(cfg, command, extra):
+    async def interrupted(cfg, command, extra, show_url=False):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(bridge, "run", interrupted)
@@ -1021,4 +1021,7 @@ def test_do_status_failed_retry_candidates(tmp_path, capsys):
     asyncio.run(bridge.do_status(cfg))
     data = json.loads(capsys.readouterr().out)
     assert data["retry_candidates"] == 1
-    assert data["failed"][0]["url"] == "u1"
+    assert data["failed"][0]["url"] == "***"  # redacted by default
+    asyncio.run(bridge.do_status(cfg, show_url=True))
+    full = json.loads(capsys.readouterr().out)
+    assert full["failed"][0]["url"] == "u1"

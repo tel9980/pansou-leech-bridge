@@ -32,11 +32,11 @@ jobs:
           pip install --require-hashes -r requirements.lock.txt
           pip install -r requirements-dev.txt
       - name: Lint (ruff)
-        run: ruff check bridge.py tests conftest.py
+        run: ruff check bridge.py pansou_bridge tests conftest.py
       - name: Type check (mypy)
         run: mypy
       - name: Run tests with coverage
-        run: pytest -q --cov=bridge --cov-report=term-missing --cov-fail-under=85
+        run: pytest -q --cov=pansou_bridge --cov-report=term-missing --cov-fail-under=85
       - name: Trivy filesystem scan
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
         with:

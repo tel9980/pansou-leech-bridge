@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-import bridge
+import pansou_bridge as bridge
 
 
 def test_ping_ok(tmp_path, capsys):

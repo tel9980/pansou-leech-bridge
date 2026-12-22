@@ -10,6 +10,7 @@ COPY requirements.lock.txt .
 RUN pip install --no-cache-dir --require-hashes -r requirements.lock.txt
 
 COPY bridge.py .
+COPY pansou_bridge ./pansou_bridge
 
 RUN useradd -m -u 10001 bridge \
  && mkdir -p /app/data \

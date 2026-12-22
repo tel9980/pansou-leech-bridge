@@ -2,7 +2,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import bridge
+import pansou_bridge as bridge
 
 
 class FakeClient:
@@ -109,7 +109,8 @@ def test_round_failed_send_not_marked(monkeypatch, tmp_path):
     monkeypatch.setattr(bridge, "PansouClient", FakePansou)
     try:
         stats = asyncio.run(bridge.run_round(cfg, store, ["k1"]))
-        assert stats == {"sent": 2, "skipped": 0, "failed": 1, "searched": 3}
+        assert {k: stats[k] for k in ("sent", "skipped", "failed", "searched")} == {
+            "sent": 2, "skipped": 0, "failed": 1, "searched": 3}
         # failed link is not recorded, so the next round retries it
         assert store.should_skip("bad", 3, 0) == (False, "")
     finally:

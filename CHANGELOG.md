@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.7.0 — 2026-12-22
+
+### 可靠性
+- 回执标题兜底加长标题门槛（`ACK_TITLE_MIN_CHARS`，默认 6 字）并可关闭
+  （`ACK_TITLE_FALLBACK=false`），避免短标题误伤；待核对窗口按 `ACK_MAX_AGE_MINUTES`
+  在 SQL 层过滤，不再被 500 条上限截断。
+- FloodWait 超限不再直接放弃：记录 `next_attempt_at`，到期后自动重试。
+- Telegram 会话失效（未授权/已吊销）立刻告警并退出，不再每轮空跑。
+- 单个关键词搜索失败不影响其它关键词；pansou 不可达时告警。
+- 告警增加 webhook（`ALERT_WEBHOOK_URL`）与本地文件（`ALERT_FILE`）兜底；
+  新增启动告警、关键词连续空结果告警、去重库体积告警。
+
+### 性能
+- 搜索结果短期缓存（`SEARCH_CACHE_MINUTES`）。
+- 发送间隔随机抖动（`SEND_JITTER_SEC`），多 chat 并发发送（`SEND_CONCURRENCY`）。
+- 清理后自动 VACUUM（`DB_VACUUM_ON_PURGE`）；新增 `vacuum`、`backup <path>` 命令。
+
+### 可观测性
+- `/metrics` 增加轮次耗时、搜索耗时、发送失败原因、最近成功时间；
+  `METRICS_TOKEN` 可选鉴权；`/healthz` 始终可用。
+- `status` 默认对 URL 脱敏，`--show-url` 才输出原链接。
+
+### 工程
+- 拆分为 `pansou_bridge` 包（config/store/pansou/metrics/telegram/deliver/
+  rounds/alerts/daemon/cli），`bridge.py` 保留为兼容入口。
+- `pyproject.toml` 增加依赖声明与 `pansou-bridge` 控制台脚本。
+- 测试 121 条，覆盖 92%。
+
+
 ## v0.6.0 — 2026-12-22
 
 ### 性能与正确性

@@ -1,7 +1,7 @@
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-import bridge
+import pansou_bridge as bridge
 
 
 def _store(tmp_path):

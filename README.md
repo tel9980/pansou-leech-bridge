@@ -193,7 +193,9 @@ INFO bridge: round done: sent=10 skipped=2 failed=0
 | `once` | 跑一轮：搜索 → 去重 → 发送，然后退出（适合 cron / GitHub Actions 定时任务） | ✅ |
 | `daemon` | 每 `INTERVAL_SEC` 秒跑一轮，每轮遍历全部关键词，常驻（Docker 默认命令） | ✅ |
 | `send <url> [password]` | 手动补发一条链接：走同一套 claim/去重流程，已发过会提示 skipped | ✅ |
-| `status` | 打印去重库统计（总数、各状态数量、最近记录、DB 大小、待重试条数、pending/failed 列表、按关键词统计）的 JSON | ❌ |
+| `status` | 打印去重库统计（总数、各状态数量、最近记录、DB 大小、待重试条数、pending/failed 列表、按关键词统计）的 JSON；URL 默认脱敏，`--show-url` 输出原链接 | ❌ |
+| `vacuum` | 对去重库执行 VACUUM，回收已删除记录占用的磁盘空间 | ❌ |
+| `backup <path>` | 用 SQLite 在线备份 API 导出一份一致的库副本（容器内路径如 `/app/data/backup.db`） | ❌ |
 | `ping` | 只读探测去重库是否可访问，成功打印 `PONG`；Docker `HEALTHCHECK` 用它 | ❌ |
 
 ```bash
@@ -302,12 +304,28 @@ LOG_REDACT_URLS = true
 设 `METRICS_PORT=9109`（`METRICS_HOST=0.0.0.0` 便于容器外抓取）后，`daemon` 会同时
 启动一个只读 HTTP 服务：
 
-- `GET /metrics` — Prometheus 文本格式：`bridge_sent_total{status="done|pending|failed|acked|sending"}`
-  （去重库各状态条数）、`bridge_rounds_total`、`bridge_round_failures_total`、
-  `bridge_last_round_sent`、`bridge_keywords_total`、`bridge_pending_total` 等。
+- `GET /metrics` — Prometheus 文本格式：`pansou_bridge_sent_total`、`pansou_bridge_skipped_total`、
+  `pansou_bridge_failed_total`、`pansou_bridge_searched_total`、`pansou_bridge_searches_total`、
+  `pansou_bridge_search_failures_total`、`pansou_bridge_acked_total`、`pansou_bridge_ack_failed_total`、
+  `pansou_bridge_rounds_total`、`pansou_bridge_rounds_failed_total`（计数器）；
+  `pansou_bridge_round_duration_seconds_{sum,count}`、`pansou_bridge_search_duration_seconds_{sum,count}`（耗时）；
+  `pansou_bridge_send_failures_total{reason="flood_wait|timeout|other"}`（失败原因）；
+  `pansou_bridge_last_success_timestamp_seconds`、`pansou_bridge_up`、`pansou_bridge_dedup_rows{status=...}`、
+  `pansou_bridge_dedup_rows_total`、`pansou_bridge_retry_queue`（瞬时值）。
 - `GET /healthz` — 返回 `ok`，可用于容器健康检查/探活。
+- 设了 `METRICS_TOKEN` 时，两个端点都需要 `Authorization: Bearer <token>`；默认监听 `127.0.0.1`，
+  需要容器外抓取再设 `METRICS_HOST=0.0.0.0`。
 
 docker-compose 里映射端口示例：`ports: ["9109:9109"]`。
+
+### 6.3 告警（可选）
+
+- `ALERT_AFTER_FAILED_ROUNDS`（默认 3）：连续失败多少轮后告警，`0` 关闭；恢复后发恢复通知。
+- `ALERT_ON_START=true`：启动时发一条，确认告警通道可用。
+- `ALERT_WEBHOOK_URL`：通用 webhook（POST JSON `{"text": "..."}`），Telegram 不可用时也能收到。
+- `ALERT_FILE`（默认 `./data/alerts.log`）：告警总是追加写入此文件，作为最后兜底。
+- `ALERT_DB_SIZE_MB`：去重库超过多少 MB 告警；`ALERT_EMPTY_ROUNDS`：关键词连续多少轮没有结果告警。
+- Telegram 会话失效（未授权/被吊销）会立刻告警并退出，而不是每轮空跑。
 
 > **敏感配置用文件注入**：`PANSOU_TOKEN`、`API_HASH`、`PHONE`、`LOGIN_CODE`、`PHONE_HASH`、`TWOFA_PASSWORD`、`TELETHON_SESSION` 都支持写成 `<变量名>_FILE=/path/to/secret`（Docker secrets / K8s Secret 挂载），文件内容会去掉首尾空白后作为变量值；此时不需要在 `.env` 里写明文。
 
@@ -494,15 +512,19 @@ DRY_RUN=true python3 bridge.py once
 python3 bridge.py daemon          # 或 once
 ```
 
+代码已拆成 `pansou_bridge/` 包（`config` / `store` / `pansou` / `metrics` / `telegram` /
+`deliver` / `rounds` / `alerts` / `daemon` / `cli`），`bridge.py` 只是兼容入口，命令行用法不变。
+`pip install .` 之后也可以用控制台脚本 `pansou-bridge daemon`。
+
 脚本启动时会读取 `.env`，无需手动 `source`。Linux 上若系统 Python 启用了 PEP 668，请使用 venv。
 
 ### 跑测试
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
-ruff check bridge.py tests conftest.py     # 代码风格
-mypy bridge.py                              # 类型检查
-pytest -q --cov=bridge --cov-report=term-missing   # 单元测试 + 覆盖率
+ruff check bridge.py pansou_bridge tests conftest.py     # 代码风格
+mypy                                        # 类型检查
+pytest -q --cov=pansou_bridge --cov-report=term-missing   # 单元测试 + 覆盖率
 ```
 
 CI（GitHub Actions）每次推送与 PR 都会先跑 ruff、mypy、pytest（覆盖率门槛 65%）和 Trivy 扫描，通过后才构建镜像；推 `v*` tag 时还会自动生成 GitHub Release。依赖更新由 Dependabot 每周提 PR。

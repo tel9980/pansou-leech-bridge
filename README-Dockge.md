@@ -260,6 +260,19 @@ A：加 `TARGET_CHATS: "-100111,-100222"` 和 `ROUTE_BY_TYPE: "baidu:-100111,qua
       # ACK_FAILURE_WORDS: "失败,错误,error,failed"
       # ACK_LOOKBACK: "100"
       # LOG_FORMAT: "text"
+      # v0.7 新增（都可选，不填用默认值）
+      # ALERT_ON_START: "false"
+      # ALERT_WEBHOOK_URL: ""
+      # ALERT_DB_SIZE_MB: "0"
+      # ALERT_EMPTY_ROUNDS: "0"
+      # ACK_TITLE_FALLBACK: "true"
+      # ACK_TITLE_MIN_CHARS: "6"
+      # SEND_JITTER_SEC: "0"
+      # SEND_CONCURRENCY: "1"
+      # SEARCH_CACHE_MINUTES: "0"
+      # DB_VACUUM_ON_PURGE: "true"
+      # METRICS_PORT: "0"
+      # METRICS_TOKEN: ""
 ```
 > 这个模板里不用填 `LOGIN_CODE` / `PHONE_HASH` / `TWOFA_PASSWORD`——登录那一步已经做完了。
 

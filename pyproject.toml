@@ -1,8 +1,23 @@
 [project]
 name = "pansou-leech-bridge"
-version = "0.6.0"
+version = "0.7.0"
 description = "pansou -> mirror-leech-telegram-bot bridge"
 requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.31",
+    "telethon>=1.36",
+]
+
+[project.scripts]
+pansou-bridge = "pansou_bridge.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["pansou_bridge"]
+py-modules = ["bridge"]
 
 [tool.ruff]
 line-length = 100
@@ -27,14 +42,14 @@ ignore_missing_imports = true
 warn_unused_ignores = true
 check_untyped_defs = true
 no_implicit_optional = true
-files = ["bridge.py", "tests", "conftest.py"]
+files = ["bridge.py", "pansou_bridge", "tests", "conftest.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
 
 [tool.coverage.run]
-source = ["bridge"]
+source = ["pansou_bridge"]
 
 [tool.coverage.report]
 show_missing = true

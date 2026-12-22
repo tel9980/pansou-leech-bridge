@@ -1,4 +1,4 @@
-import bridge
+import pansou_bridge as bridge
 
 
 class FakeResp:

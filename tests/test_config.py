@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-import bridge
+import pansou_bridge as bridge
 
 
 def test_split_and_bool():

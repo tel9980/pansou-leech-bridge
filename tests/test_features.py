@@ -3,7 +3,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import bridge
+import pansou_bridge as bridge
 
 
 class FakeResp:
@@ -404,7 +404,10 @@ def test_flood_wait_too_long_gives_up(monkeypatch, tmp_path):
     try:
         stats = asyncio.run(bridge.run_round(cfg, store, ["k1"]))
         assert stats["sent"] == 0 and stats["failed"] == 1
-        assert store.count() == 0  # aborted claim is removed
+        assert store.count() == 1  # claim is kept and deferred, not aborted
+        row = store.conn.execute(
+            "SELECT status, next_attempt_at FROM sent").fetchone()
+        assert row[0] == "pending" and row[1]
     finally:
         store.close()
 

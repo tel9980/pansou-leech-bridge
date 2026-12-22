@@ -25,6 +25,7 @@ def test_parse_proxy_variants():
                   "https": "socks5://user:pass@1.2.3.4:1080"}
 
     tp, _ = bridge._parse_proxy("socks5h://1.2.3.4:1080")
+    assert tp is not None
     assert tp[0] == "socks5"
 
     tp, _ = bridge._parse_proxy("http://127.0.0.1")

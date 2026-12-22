@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import bridge
 
@@ -42,7 +43,7 @@ class FakePansou:
 
 
 def _cfg(**kw):
-    base = dict(
+    base: dict[str, Any] = dict(
         keywords=["k1"],
         max_per_run=10,
         send_interval=0,

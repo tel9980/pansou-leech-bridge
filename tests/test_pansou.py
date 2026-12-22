@@ -29,7 +29,7 @@ class FakeSession:
 def _client(post_data=None, get_data=None):
     cfg = bridge.Config(pansou_url="http://pansou:8888")
     client = bridge.PansouClient(cfg)
-    client.session = FakeSession(post_data=post_data, get_data=get_data)
+    client.session = FakeSession(post_data=post_data, get_data=get_data)  # type: ignore[assignment]
     return client
 
 
@@ -74,9 +74,10 @@ def test_search_payload_includes_filters():
         filter_exclude=["预告"],
     )
     client = bridge.PansouClient(cfg)
-    client.session = FakeSession(post_data={})
+    fake = FakeSession(post_data={})
+    client.session = fake  # type: ignore[assignment]
     client.search("kw")
-    _, payload = client.session.posts[0]
+    _, payload = fake.posts[0]
     assert payload["cloud_types"] == ["quark"]
     assert payload["channels"] == ["ch1"]
     assert payload["plugins"] == ["p1"]

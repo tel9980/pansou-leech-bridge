@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -33,6 +35,7 @@ import signal
 import sqlite3
 import sys
 import time
+import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -66,6 +69,19 @@ _DEFAULT_ACK_SUCCESS = [
 ]
 _DEFAULT_ACK_FAILURE = ["失败", "错误", "error", "failed"]
 
+# Optional config.toml values (env vars always win). Keys use env var names.
+_FILE_CONFIG: dict[str, Any] = {}
+
+# Edition/quality tokens stripped before title comparison, so "4K 中字" and
+# "1080p 双语" of the same release collapse to the same title key.
+_QUALITY_TOKENS = re.compile(
+    r"(?:2160p|1080p|720p|480p|4k|8k|bluray|blu-ray|web-?dl|webrip|hdrip|"
+    r"hdtv|bdrip|remux|x264|x265|h\.?264|h\.?265|hevc|aac|dts|hdr10?|"
+    r"10bit|60fps|中文字幕|中字|双语|国语|粤语|字幕|完整版|未删减|高清|超清|蓝光|"
+    r"无水印|无广告|原盘)",
+    re.IGNORECASE,
+)
+
 
 # --------------------------------------------------------------------------- #
 # small helpers
@@ -82,6 +98,35 @@ def _bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def load_config_file(path: str | None = None) -> None:
+    """Load optional config.toml; its keys are env var names (env wins)."""
+    target = Path(path or os.getenv("CONFIG_FILE", "config.toml"))
+    if not target.is_file():
+        return
+    try:
+        data = tomllib.loads(target.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"Invalid config file {target}: {exc}") from None
+    _FILE_CONFIG.update(data)
+
+
+def _value(name: str) -> str | None:
+    """Env var first, then config.toml value, normalized to a string."""
+    raw = os.getenv(name)
+    if raw is not None:
+        return raw
+    val = _FILE_CONFIG.get(name)
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple)):
+        return ",".join(str(x) for x in val)
+    if isinstance(val, dict):
+        return ",".join(f"{k}:{v}" for k, v in val.items())
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return str(val)
+
+
 def _env(name: str, default: str = "") -> str:
     """Read NAME, or NAME_FILE (Docker secrets) when the file variant is set."""
     file_path = os.getenv(f"{name}_FILE")
@@ -90,11 +135,12 @@ def _env(name: str, default: str = "") -> str:
         if not p.is_file():
             raise ValueError(f"{name}_FILE points to a missing file: {file_path}")
         return p.read_text(encoding="utf-8").strip()
-    return os.getenv(name, default)
+    value = _value(name)
+    return default if value is None else value
 
 
 def _env_int(name: str, default: int) -> int:
-    raw = os.getenv(name)
+    raw = _value(name)
     if raw is None or raw.strip() == "":
         return default
     try:
@@ -104,13 +150,26 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
+    raw = _value(name)
     if raw is None or raw.strip() == "":
         return default
     try:
         return float(raw.strip())
     except ValueError:
         raise ValueError(f"{name} must be a number, got {raw!r}") from None
+
+
+def redact_url(url: str) -> str:
+    """Shorten a share URL for logs: keep host, hide path/query tokens."""
+    raw = (url or "").strip()
+    try:
+        p = urlparse(raw)
+    except ValueError:
+        return "***"
+    if not p.scheme or not p.netloc:
+        return "***"
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:6]
+    return f"{p.netloc}{p.path[:4]}\u2026{digest}"
 
 
 def load_env_file(path: str | None = None) -> None:
@@ -178,10 +237,11 @@ def normalize_url(url: str) -> str:
 
 
 def title_key(note: str) -> str | None:
-    """Normalized title used for cross-netdisk dedup (letters/digits only)."""
+    """Normalized title for cross-netdisk dedup (quality tokens stripped)."""
     if not note:
         return None
-    key = re.sub(r"[\W_]+", "", note.lower(), flags=re.UNICODE)
+    cleaned = _QUALITY_TOKENS.sub("", note.lower())
+    key = re.sub(r"[\W_]+", "", cleaned, flags=re.UNICODE)
     return key or None
 
 
@@ -219,6 +279,120 @@ def _parse_route_map(value: str | None) -> dict[str, str]:
             )
         out[kind] = chat
     return out
+
+
+# --------------------------------------------------------------------------- #
+# metrics
+# --------------------------------------------------------------------------- #
+_METRICS: dict[str, int] = {
+    "sent_total": 0,
+    "skipped_total": 0,
+    "failed_total": 0,
+    "searched_total": 0,
+    "acked_total": 0,
+    "ack_failed_total": 0,
+    "rounds_total": 0,
+    "rounds_failed_total": 0,
+}
+
+
+def _metric_inc(name: str, value: int = 1) -> None:
+    _METRICS[name] = _METRICS.get(name, 0) + value
+
+
+def _log_url(cfg: Config, url: str) -> str:
+    return redact_url(url) if cfg.log_redact_urls else url
+
+
+def render_metrics(cfg: Config, store: DedupStore) -> str:
+    stats = store.stats(limit=0)
+    retry = len(store.due_retries(
+        cfg.max_attempts, cfg.pending_retry_hours, cfg.ack_failed_retry_hours))
+    lines = [
+        "# HELP pansou_bridge_sent_total Links sent successfully",
+        "# TYPE pansou_bridge_sent_total counter",
+        f"pansou_bridge_sent_total {_METRICS['sent_total']}",
+        "# HELP pansou_bridge_skipped_total Links skipped by dedup",
+        "# TYPE pansou_bridge_skipped_total counter",
+        f"pansou_bridge_skipped_total {_METRICS['skipped_total']}",
+        "# HELP pansou_bridge_failed_total Send failures",
+        "# TYPE pansou_bridge_failed_total counter",
+        f"pansou_bridge_failed_total {_METRICS['failed_total']}",
+        "# HELP pansou_bridge_searched_total Links returned by pansou",
+        "# TYPE pansou_bridge_searched_total counter",
+        f"pansou_bridge_searched_total {_METRICS['searched_total']}",
+        "# HELP pansou_bridge_acked_total Bot acknowledgements (success)",
+        "# TYPE pansou_bridge_acked_total counter",
+        f"pansou_bridge_acked_total {_METRICS['acked_total']}",
+        "# HELP pansou_bridge_ack_failed_total Bot acknowledgements (failure)",
+        "# TYPE pansou_bridge_ack_failed_total counter",
+        f"pansou_bridge_ack_failed_total {_METRICS['ack_failed_total']}",
+        "# HELP pansou_bridge_rounds_total Rounds executed",
+        "# TYPE pansou_bridge_rounds_total counter",
+        f"pansou_bridge_rounds_total {_METRICS['rounds_total']}",
+        "# HELP pansou_bridge_rounds_failed_total Rounds that raised",
+        "# TYPE pansou_bridge_rounds_failed_total counter",
+        f"pansou_bridge_rounds_failed_total {_METRICS['rounds_failed_total']}",
+        "# HELP pansou_bridge_dedup_rows Dedup rows by status",
+        "# TYPE pansou_bridge_dedup_rows gauge",
+    ]
+    for status, n in sorted(stats["by_status"].items()):
+        lines.append(f'pansou_bridge_dedup_rows{{status="{status}"}} {n}')
+    lines += [
+        "# HELP pansou_bridge_dedup_rows_total Dedup rows total",
+        "# TYPE pansou_bridge_dedup_rows_total gauge",
+        f"pansou_bridge_dedup_rows_total {stats['total']}",
+        "# HELP pansou_bridge_retry_queue Rows due for retry",
+        "# TYPE pansou_bridge_retry_queue gauge",
+        f"pansou_bridge_retry_queue {retry}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _metrics_handler(cfg: Config, store: DedupStore):
+    """Build the asyncio handler serving /metrics and /healthz."""
+
+    async def handle(reader: asyncio.StreamReader,
+                     writer: asyncio.StreamWriter) -> None:
+        try:
+            line = await asyncio.wait_for(reader.readline(), timeout=5)
+            parts = line.decode("latin-1").split(" ")
+            path = parts[1] if len(parts) > 1 else "/"
+            if path == "/metrics":
+                body = render_metrics(cfg, store).encode("utf-8")
+                status = "200 OK"
+            elif path == "/healthz":
+                body = b"ok\n"
+                status = "200 OK"
+            else:
+                body = b"not found\n"
+                status = "404 Not Found"
+            head = (
+                f"HTTP/1.1 {status}\r\n"
+                "Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            )
+            writer.write(head.encode("latin-1") + body)
+            await writer.drain()
+        except Exception:  # a broken probe must never kill the server
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                writer.close()
+
+    return handle
+
+
+async def _metrics_server(cfg: Config, store: DedupStore,
+                          stop: asyncio.Event) -> None:
+    server = await asyncio.start_server(
+        _metrics_handler(cfg, store), cfg.metrics_host, cfg.metrics_port)
+    try:
+        async with server:
+            await stop.wait()
+    finally:
+        server.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -284,35 +458,47 @@ class Config:
 
     # alerting
     alert_after_failed_rounds: int = 3  # 0 = disabled
+    alert_cooldown_minutes: int = 60    # 0 = no cooldown
+    log_redact_urls: bool = True
+
+    # keyword scheduling (0 = search every round)
+    keyword_search_interval_min: float = 0.0
+
+    # bot-reported failures may be retried after this many hours (0 = never)
+    ack_failed_retry_hours: float = 0.0
+
+    # Prometheus metrics endpoint (0 = disabled)
+    metrics_port: int = 0
+    metrics_host: str = "127.0.0.1"
 
     telethon_proxy: tuple | None = None
     requests_proxies: dict | None = None
 
     @classmethod
     def from_env(cls) -> "Config":
-        target_chat = os.getenv("TARGET_CHAT", "").strip()
-        target_chats = _split(os.getenv("TARGET_CHATS"))
+        target_chat = (_value("TARGET_CHAT") or "").strip()
+        target_chats = _split(_value("TARGET_CHATS"))
         if not target_chats and target_chat:
             target_chats = [target_chat]
         cfg = cls(
-            pansou_url=os.getenv("PANSOU_URL", "http://127.0.0.1:8888").rstrip("/"),
+            pansou_url=(_value("PANSOU_URL") or "http://127.0.0.1:8888").rstrip("/"),
             pansou_token=_env("PANSOU_TOKEN"),
-            keywords=_split(os.getenv("KEYWORDS")),
-            cloud_types=_split(os.getenv("CLOUD_TYPES")),
-            filter_include=_split(os.getenv("FILTER_INCLUDE")),
-            filter_exclude=_split(os.getenv("FILTER_EXCLUDE")),
-            channels=_split(os.getenv("CHANNELS")),
-            plugins=_split(os.getenv("PLUGINS")),
-            src=os.getenv("SRC", "all"),
-            res=os.getenv("RES", "merge"),
-            refresh=_bool(os.getenv("REFRESH")),
+            keywords=_split(_value("KEYWORDS")),
+            cloud_types=_split(_value("CLOUD_TYPES")),
+            filter_include=_split(_value("FILTER_INCLUDE")),
+            filter_exclude=_split(_value("FILTER_EXCLUDE")),
+            channels=_split(_value("CHANNELS")),
+            plugins=_split(_value("PLUGINS")),
+            src=_value("SRC") or "all",
+            res=_value("RES") or "merge",
+            refresh=_bool(_value("REFRESH")),
             request_timeout=_env_int("REQUEST_TIMEOUT", 60),
             pansou_retries=_env_int("PANSOU_RETRIES", 3),
             target_chat=target_chat,
             target_chats=target_chats,
-            route_by_type=_parse_route_map(os.getenv("ROUTE_BY_TYPE")),
-            bot_command=os.getenv("BOT_COMMAND", "/mirror"),
-            bot_command_template=os.getenv("BOT_COMMAND_TEMPLATE", ""),
+            route_by_type=_parse_route_map(_value("ROUTE_BY_TYPE")),
+            bot_command=_value("BOT_COMMAND") or "/mirror",
+            bot_command_template=_value("BOT_COMMAND_TEMPLATE") or "",
             api_id=_env_int("API_ID", 0),
             api_hash=_env("API_HASH"),
             phone=_env("PHONE"),
@@ -320,29 +506,36 @@ class Config:
             phone_hash=_env("PHONE_HASH"),
             twofa_password=_env("TWOFA_PASSWORD"),
             session_string=_env("TELETHON_SESSION"),
-            session_path=os.getenv("SESSION_PATH", "./data/bridge"),
-            db_path=os.getenv("DB_PATH", "./data/bridge.db"),
+            session_path=_value("SESSION_PATH") or "./data/bridge",
+            db_path=_value("DB_PATH") or "./data/bridge.db",
             max_per_run=_env_int("MAX_PER_RUN", 10),
             send_interval=_env_float("SEND_INTERVAL_SEC", 2.0),
             interval=_env_int("INTERVAL_SEC", 3600),
-            dry_run=_bool(os.getenv("DRY_RUN")),
-            proxy_url=os.getenv("PROXY", ""),
-            log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
-            log_format=os.getenv("LOG_FORMAT", "text").strip().lower(),
+            dry_run=_bool(_value("DRY_RUN")),
+            proxy_url=_value("PROXY") or "",
+            log_level=(_value("LOG_LEVEL") or "INFO").upper(),
+            log_format=(_value("LOG_FORMAT") or "text").strip().lower(),
             pending_retry_hours=_env_float("PENDING_RETRY_HOURS", 0.0),
             max_attempts=_env_int("MAX_ATTEMPTS", 3),
             dedup_ttl_days=_env_int("DEDUP_TTL_DAYS", 0),
-            dedup_by_title=_bool(os.getenv("DEDUP_BY_TITLE")),
+            dedup_by_title=_bool(_value("DEDUP_BY_TITLE")),
             stale_sending_minutes=_env_int("STALE_SENDING_MINUTES", 30),
-            ack_enabled=_bool(os.getenv("ACK_ENABLED")),
-            ack_success_words=_split(os.getenv("ACK_SUCCESS_WORDS"))
+            ack_enabled=_bool(_value("ACK_ENABLED")),
+            ack_success_words=_split(_value("ACK_SUCCESS_WORDS"))
             or list(_DEFAULT_ACK_SUCCESS),
-            ack_failure_words=_split(os.getenv("ACK_FAILURE_WORDS"))
+            ack_failure_words=_split(_value("ACK_FAILURE_WORDS"))
             or list(_DEFAULT_ACK_FAILURE),
             ack_max_age_minutes=_env_int("ACK_MAX_AGE_MINUTES", 120),
             ack_lookback=_env_int("ACK_LOOKBACK", 100),
+            ack_failed_retry_hours=_env_float("ACK_FAILED_RETRY_HOURS", 0.0),
             flood_wait_max=_env_int("FLOOD_WAIT_MAX_SEC", 300),
             alert_after_failed_rounds=_env_int("ALERT_AFTER_FAILED_ROUNDS", 3),
+            alert_cooldown_minutes=_env_int("ALERT_COOLDOWN_MINUTES", 60),
+            log_redact_urls=_bool(_value("LOG_REDACT_URLS"), True),
+            keyword_search_interval_min=_env_float(
+                "KEYWORD_SEARCH_INTERVAL_MIN", 0.0),
+            metrics_port=_env_int("METRICS_PORT", 0),
+            metrics_host=_value("METRICS_HOST") or "127.0.0.1",
         )
         cfg.telethon_proxy, cfg.requests_proxies = _parse_proxy(cfg.proxy_url)
         return cfg
@@ -394,6 +587,21 @@ class Config:
         if self.log_format not in {"text", "json"}:
             raise ValueError(
                 f"LOG_FORMAT must be 'text' or 'json', got {self.log_format!r}")
+        if self.keyword_search_interval_min < 0:
+            raise ValueError(
+                "KEYWORD_SEARCH_INTERVAL_MIN must be >= 0, "
+                f"got {self.keyword_search_interval_min}")
+        if self.ack_failed_retry_hours < 0:
+            raise ValueError(
+                "ACK_FAILED_RETRY_HOURS must be >= 0, "
+                f"got {self.ack_failed_retry_hours}")
+        if self.alert_cooldown_minutes < 0:
+            raise ValueError(
+                "ALERT_COOLDOWN_MINUTES must be >= 0, "
+                f"got {self.alert_cooldown_minutes}")
+        if not (0 <= self.metrics_port <= 65535):
+            raise ValueError(
+                f"METRICS_PORT must be 0..65535, got {self.metrics_port}")
 
     def validate_for_send(self) -> None:
         missing = []
@@ -574,6 +782,9 @@ class DedupStore:
         );
         CREATE INDEX IF NOT EXISTS idx_sent_status ON sent(status);
         CREATE INDEX IF NOT EXISTS idx_sent_title ON sent(title_key);
+        CREATE INDEX IF NOT EXISTS idx_sent_status_time
+            ON sent(status, last_attempt_at);
+        CREATE INDEX IF NOT EXISTS idx_sent_chat_status ON sent(chat_id, status);
         CREATE TABLE IF NOT EXISTS meta (
             key TEXT PRIMARY KEY,
             value TEXT
@@ -671,9 +882,24 @@ class DedupStore:
     # -- state helpers -----------------------------------------------------
     @staticmethod
     def _skip_reason(status: str, attempts: int, last_attempt: str | None,
-                     max_attempts: int, retry_hours: float) -> tuple[bool, str]:
-        if status in ("done", "acked", "failed"):
+                     max_attempts: int, retry_hours: float,
+                     failed_retry_hours: float = 0.0) -> tuple[bool, str]:
+        if status in ("done", "acked"):
             return True, status
+        if status == "failed":
+            if failed_retry_hours <= 0:
+                return True, "failed"
+            if attempts >= max_attempts:
+                return True, "failed (max attempts)"
+            if last_attempt:
+                try:
+                    age = (datetime.now(timezone.utc)
+                           - datetime.fromisoformat(last_attempt)).total_seconds()
+                except ValueError:
+                    age = failed_retry_hours * 3600
+                if age < failed_retry_hours * 3600:
+                    return True, "failed (waiting)"
+            return False, "retry (failed)"
         if status == "sending":
             return True, "sending"
         if status != "pending":
@@ -693,7 +919,8 @@ class DedupStore:
         return False, "retry"
 
     def should_skip(self, url: str, max_attempts: int, retry_hours: float,
-                    chat_id: str | None = None) -> tuple[bool, str]:
+                    chat_id: str | None = None,
+                    failed_retry_hours: float = 0.0) -> tuple[bool, str]:
         if chat_id is None:
             row = self.conn.execute(
                 "SELECT status, attempts, last_attempt_at FROM sent "
@@ -709,11 +936,13 @@ class DedupStore:
         if row is None:
             return False, ""
         return self._skip_reason(row[0], row[1], row[2],
-                                 max_attempts, retry_hours)
+                                 max_attempts, retry_hours,
+                                 failed_retry_hours)
 
     def claim(self, url: str, keyword: str, chat_id: str,
               link: dict[str, str], max_attempts: int, retry_hours: float,
-              dedup_by_title: bool = False) -> Claim | None:
+              dedup_by_title: bool = False,
+              failed_retry_hours: float = 0.0) -> Claim | None:
         """Atomically claim a link for sending.
 
         Writes a ``sending`` placeholder inside a BEGIN IMMEDIATE transaction.
@@ -731,7 +960,8 @@ class DedupStore:
             ).fetchone()
             if row is not None:
                 skip, _ = self._skip_reason(
-                    row[0], row[1], row[2], max_attempts, retry_hours)
+                    row[0], row[1], row[2], max_attempts, retry_hours,
+                    failed_retry_hours)
                 if skip:
                     self.conn.execute("COMMIT")
                     return None
@@ -877,16 +1107,19 @@ class DedupStore:
         )
         return cur.rowcount
 
-    def due_retries(self, max_attempts: int, retry_hours: float
+    def due_retries(self, max_attempts: int, retry_hours: float,
+                    failed_retry_hours: float = 0.0
                     ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for row in self.conn.execute(
             "SELECT url, chat_id, status, attempts, last_attempt_at, keyword, "
-            "password, type, note FROM sent WHERE status = 'pending'"
+            "password, type, note FROM sent "
+            "WHERE status IN ('pending', 'failed')"
         ):
             url, chat, status, attempts, last_attempt, kw, pw, typ, note = row
             skip, _ = self._skip_reason(
-                status, attempts, last_attempt, max_attempts, retry_hours)
+                status, attempts, last_attempt, max_attempts, retry_hours,
+                failed_retry_hours)
             if not skip:
                 out.append({
                     "url": url, "chat_id": chat, "keyword": kw or "",
@@ -894,13 +1127,14 @@ class DedupStore:
                 })
         return out
 
-    def retry_candidates(self, max_attempts: int, retry_hours: float
-                         ) -> list[str]:
-        return [r["url"] for r in self.due_retries(max_attempts, retry_hours)]
+    def retry_candidates(self, max_attempts: int, retry_hours: float,
+                         failed_retry_hours: float = 0.0) -> list[str]:
+        return [r["url"] for r in self.due_retries(
+            max_attempts, retry_hours, failed_retry_hours)]
 
     def ack_pending(self, limit: int = 500) -> list[dict[str, Any]]:
         rows = self.conn.execute(
-            "SELECT url, chat_id, message_id, status, last_attempt_at "
+            "SELECT url, chat_id, message_id, status, last_attempt_at, note "
             "FROM sent WHERE message_id IS NOT NULL "
             "AND status IN ('done', 'pending') "
             "ORDER BY last_attempt_at DESC LIMIT ?",
@@ -908,7 +1142,7 @@ class DedupStore:
         ).fetchall()
         return [
             {"url": r[0], "chat_id": r[1], "message_id": r[2], "status": r[3],
-             "last_attempt_at": r[4]}
+             "last_attempt_at": r[4], "note": r[5] or ""}
             for r in rows
         ]
 
@@ -1109,7 +1343,7 @@ async def do_login(cfg: Config) -> None:
 async def do_check(cfg: Config) -> None:
     pansou = PansouClient(cfg)
     try:
-        health = pansou.health()
+        health = await asyncio.to_thread(pansou.health)
         LOG.info("pansou OK: channels_count=%s plugins=%s",
                  health.get("channels_count"), health.get("plugin_count"))
     except Exception as exc:
@@ -1142,16 +1376,40 @@ def _reply_to_id(msg: Any) -> int | None:
     return rid
 
 
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
+
+
 async def reconcile_acks(client, cfg: Config, store: DedupStore) -> int:
-    """Match bot replies to our sent messages and update link states."""
+    """Match bot replies to our sent links and update link states.
+
+    A message matches when it replies to our message, or (fallback) when it
+    quotes the same link URL or the same normalized title. Only messages
+    younger than ACK_MAX_AGE_MINUTES are considered; the newest match wins.
+    """
     if not cfg.ack_enabled:
         return 0
+    now = datetime.now(timezone.utc)
     tracked: dict[tuple[str, int], dict[str, Any]] = {}
+    by_url: dict[tuple[str, str], dict[str, Any]] = {}
+    by_title: dict[tuple[str, str], dict[str, Any]] = {}
     for pending in store.ack_pending():
+        last = pending.get("last_attempt_at")
+        if last:
+            try:
+                age = (now - datetime.fromisoformat(last)).total_seconds()
+            except ValueError:
+                age = 0.0
+            if age > cfg.ack_max_age_minutes * 60:
+                continue
         tracked[(pending["chat_id"], pending["message_id"])] = pending
+        by_url[(pending["chat_id"], normalize_url(pending["url"]))] = pending
+        key = title_key(pending.get("note") or "")
+        if key:
+            by_title[(pending["chat_id"], key)] = pending
     if not tracked:
         return 0
     updated = 0
+    handled: set[tuple[str, int]] = set()
     for chat in sorted({c for c, _ in tracked}):
         try:
             msgs = await client.get_messages(chat, limit=cfg.ack_lookback)
@@ -1160,21 +1418,40 @@ async def reconcile_acks(client, cfg: Config, store: DedupStore) -> int:
             continue
         for msg in msgs or []:
             rid = _reply_to_id(msg)
-            if rid is None:
-                continue
-            entry = tracked.get((chat, rid))
+            text = (getattr(msg, "message", None)
+                    or getattr(msg, "text", None) or "")
+            entry = tracked.get((chat, rid)) if rid is not None else None
+            if entry is None:
+                low = text.lower()
+                for found in _URL_RE.findall(text):
+                    entry = by_url.get((chat, normalize_url(found)))
+                    if entry is not None:
+                        break
+                if entry is None and low:
+                    text_key = title_key(low) or ""
+                    if text_key:
+                        for (c, key), item in by_title.items():
+                            if c == chat and key in text_key:
+                                entry = item
+                                break
             if entry is None:
                 continue
-            text = (getattr(msg, "message", None)
-                    or getattr(msg, "text", None) or "").lower()
-            if any(w in text for w in cfg.ack_failure_words):
+            eid = (entry["chat_id"], entry["message_id"])
+            if eid in handled:
+                continue
+            low = text.lower()
+            if any(w in low for w in cfg.ack_failure_words):
                 store.mark_failed(entry["url"], chat)
                 updated += 1
-                LOG.info("ack FAILED: %s", entry["url"])
-            elif any(w in text for w in cfg.ack_success_words):
+                handled.add(eid)
+                _metric_inc("ack_failed_total")
+                LOG.info("ack FAILED: %s", _log_url(cfg, entry["url"]))
+            elif any(w in low for w in cfg.ack_success_words):
                 store.mark_acked(entry["url"], chat)
                 updated += 1
-                LOG.info("ack OK: %s", entry["url"])
+                handled.add(eid)
+                _metric_inc("acked_total")
+                LOG.info("ack OK: %s", _log_url(cfg, entry["url"]))
     return updated
 
 
@@ -1195,22 +1472,27 @@ async def _deliver(cfg: Config, store: DedupStore, client, link: dict[str, str],
 
     if cfg.dry_run:
         skip, reason = store.should_skip(
-            url, cfg.max_attempts, cfg.pending_retry_hours, chat)
+            url, cfg.max_attempts, cfg.pending_retry_hours, chat,
+            cfg.ack_failed_retry_hours)
         if skip:
             stats["skipped"] += 1
-            LOG.debug("skip (%s): %s", reason, url)
+            _metric_inc("skipped_total")
+            LOG.debug("skip (%s): %s", reason, _log_url(cfg, url))
             return False
         LOG.info("[DRY_RUN] would send: %s", text)
         stats["sent"] += 1
+        _metric_inc("sent_total")
         return True
 
     claim = store.claim(
         url, keyword, chat, link, cfg.max_attempts, cfg.pending_retry_hours,
         dedup_by_title=cfg.dedup_by_title,
+        failed_retry_hours=cfg.ack_failed_retry_hours,
     )
     if claim is None:
         stats["skipped"] += 1
-        LOG.debug("skip (already handled): %s", url)
+        _metric_inc("skipped_total")
+        LOG.debug("skip (already handled): %s", _log_url(cfg, url))
         return False
 
     async def _send() -> Any:
@@ -1229,11 +1511,13 @@ async def _deliver(cfg: Config, store: DedupStore, client, link: dict[str, str],
                 except Exception as exc2:
                     store.abort(url, chat, claim.prev)
                     stats["failed"] += 1
-                    LOG.warning("send FAILED %s: %s", url, exc2)
+                    _metric_inc("failed_total")
+                    LOG.warning("send FAILED %s: %s", _log_url(cfg, url), exc2)
                     return False
             else:
                 store.abort(url, chat, claim.prev)
                 stats["failed"] += 1
+                _metric_inc("failed_total")
                 LOG.warning(
                     "FloodWait %ss exceeds FLOOD_WAIT_MAX_SEC=%s; giving up "
                     "this link", wait, cfg.flood_wait_max)
@@ -1241,7 +1525,8 @@ async def _deliver(cfg: Config, store: DedupStore, client, link: dict[str, str],
         else:
             store.abort(url, chat, claim.prev)
             stats["failed"] += 1
-            LOG.warning("send FAILED %s: %s", url, exc)
+            _metric_inc("failed_total")
+            LOG.warning("send FAILED %s: %s", _log_url(cfg, url), exc)
             return False
 
     store.complete(
@@ -1249,13 +1534,47 @@ async def _deliver(cfg: Config, store: DedupStore, client, link: dict[str, str],
         message_id=getattr(msg, "id", None),
     )
     stats["sent"] += 1
-    LOG.info("sent: %s", url)
+    _metric_inc("sent_total")
+    LOG.info("sent: %s", _log_url(cfg, url))
     return True
 
 
+def _keyword_due(store: DedupStore, cfg: Config, kw: str) -> bool:
+    """True when a keyword may be searched again (interval + idle backoff)."""
+    interval_min = cfg.keyword_search_interval_min
+    if interval_min <= 0:
+        return True
+    raw = store.get_meta(f"kw_last:{kw}")
+    if not raw:
+        return True
+    try:
+        last = datetime.fromisoformat(raw)
+    except ValueError:
+        return True
+    idle = store.get_meta_int(f"kw_idle:{kw}")
+    interval = interval_min * 60 * min(2 ** idle, 8)
+    return (datetime.now(timezone.utc) - last).total_seconds() >= interval
+
+
+def _mark_keyword_searched(store: DedupStore, cfg: Config, kw: str,
+                           new_found: bool) -> None:
+    if cfg.keyword_search_interval_min <= 0:
+        return
+    store.set_meta(f"kw_last:{kw}", _now_iso())
+    idle = store.get_meta_int(f"kw_idle:{kw}")
+    if new_found:
+        store.set_meta(f"kw_idle:{kw}", "0")
+    else:
+        store.set_meta(f"kw_idle:{kw}", str(min(idle + 1, 6)))
+
+
 async def run_round(cfg: Config, store: DedupStore,
-                    keywords: list[str]) -> dict[str, int]:
-    """One round: due retries, then every keyword with fair quotas."""
+                    keywords: list[str], client=None) -> dict[str, int]:
+    """One round: due retries, then every due keyword with fair quotas.
+
+    ``client`` may be a long-lived Telegram client owned by the daemon; when
+    omitted (``once``), a client is created and closed for this round only.
+    """
     stats = {"sent": 0, "skipped": 0, "failed": 0, "searched": 0}
     retry_enabled = cfg.pending_retry_hours > 0
     lock = _InstanceLock(cfg.db_path)
@@ -1270,11 +1589,14 @@ async def run_round(cfg: Config, store: DedupStore,
             LOG.info("recovered %s stale 'sending' rows", recovered)
 
         pansou = PansouClient(cfg)
-        client_ctx = None
+        client_ctx = client
+        own_client = False
         if not cfg.dry_run:
             cfg.validate_for_send()
-            client_ctx = make_client(cfg)
-            await client_ctx.connect()
+            if client_ctx is None:
+                client_ctx = make_client(cfg)
+                own_client = True
+                await client_ctx.connect()
             if not await client_ctx.is_user_authorized():
                 raise RuntimeError("Telegram not authorized, run `login` first")
             for chat in cfg.chats():
@@ -1292,8 +1614,9 @@ async def run_round(cfg: Config, store: DedupStore,
                     await asyncio.sleep(cfg.send_interval)
 
             # 1) retry queue: links that dropped out of search results
-            for item in store.due_retries(cfg.max_attempts,
-                                          cfg.pending_retry_hours):
+            for item in store.due_retries(
+                    cfg.max_attempts, cfg.pending_retry_hours,
+                    cfg.ack_failed_retry_hours):
                 if stats["sent"] >= cfg.max_per_run:
                     break
                 link = {
@@ -1306,7 +1629,7 @@ async def run_round(cfg: Config, store: DedupStore,
                                   tried):
                     await _maybe_sleep()
 
-            # 2) search every keyword, rotating the start for fairness
+            # 2) search every due keyword, rotating the start for fairness
             kws = list(keywords)
             if kws:
                 start = store.get_meta_int("keyword_rotation", 0) % len(kws)
@@ -1319,14 +1642,19 @@ async def run_round(cfg: Config, store: DedupStore,
             for kw in rotated:
                 if stats["sent"] >= cfg.max_per_run:
                     break
+                if not _keyword_due(store, cfg, kw):
+                    LOG.debug("keyword %r not due yet, skip", kw)
+                    continue
                 LOG.info("searching keyword=%r", kw)
-                links = pansou.search(kw)
+                links = await asyncio.to_thread(pansou.search, kw)
                 results[kw] = links
                 stats["searched"] += len(links)
+                _metric_inc("searched_total", len(links))
                 LOG.info("got %s unique links", len(links))
                 for link in links[:20]:
-                    LOG.debug("  [%s] %s %s", link["type"], link["url"],
-                              link["password"])
+                    LOG.debug("  [%s] %s %s", link["type"],
+                              _log_url(cfg, link["url"]), link["password"])
+                before_sent = stats["sent"]
                 sent_kw = 0
                 for link in links:
                     if stats["sent"] >= cfg.max_per_run or sent_kw >= quota:
@@ -1336,6 +1664,8 @@ async def run_round(cfg: Config, store: DedupStore,
                                       retry_enabled, stats, tried):
                         sent_kw += 1
                         await _maybe_sleep()
+                _mark_keyword_searched(store, cfg, kw,
+                                       new_found=stats["sent"] > before_sent)
 
             # 3) leftover budget: second pass over already-fetched results
             if stats["sent"] < cfg.max_per_run:
@@ -1352,20 +1682,24 @@ async def run_round(cfg: Config, store: DedupStore,
             if stats["sent"] >= cfg.max_per_run:
                 LOG.info("hit MAX_PER_RUN=%s, stop", cfg.max_per_run)
         finally:
-            if client_ctx is not None:
+            if own_client and client_ctx is not None:
                 await client_ctx.disconnect()
     finally:
         lock.release()
     return stats
 
 
-async def send_alert(cfg: Config, text: str) -> None:
+async def send_alert(cfg: Config, text: str, client=None) -> None:
     """Best-effort alert message to the first target chat (never raises)."""
     if cfg.dry_run:
         LOG.info("[DRY_RUN] alert: %s", text)
         return
     try:
         cfg.validate_for_send()
+        if client is not None:
+            await client.send_message(cfg.chats()[0], text)
+            LOG.info("alert sent: %s", text)
+            return
         client = make_client(cfg)
         async with client:
             await client.connect()
@@ -1386,43 +1720,90 @@ async def daemon(cfg: Config, store: DedupStore) -> None:
     except (NotImplementedError, RuntimeError):  # pragma: no cover
         pass
 
+    client = None
+    if not cfg.dry_run:
+        cfg.validate_for_send()
+        client = make_client(cfg)
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise RuntimeError("Telegram not authorized, run `login` first")
+        for chat in cfg.chats():
+            await client.get_entity(chat)
+
+    metrics_task = None
+    if cfg.metrics_port > 0:
+        metrics_task = asyncio.create_task(_metrics_server(cfg, store, stop))
+        LOG.info("metrics endpoint on http://%s:%s/metrics",
+                 cfg.metrics_host, cfg.metrics_port)
+
     consecutive_failed = 0
+    alerting = False
+    last_alert = 0.0
     LOG.info("daemon started: interval=%ss keywords=%s", cfg.interval,
              cfg.keywords)
-    while not stop.is_set():
-        failed_round = 0
-        try:
-            stats = await run_round(cfg, store, cfg.keywords)
-            LOG.info("round done: sent=%s skipped=%s failed=%s",
-                     stats["sent"], stats["skipped"], stats["failed"])
-            if stats["failed"] > 0:
-                failed_round = 1
-        except Exception as exc:
-            LOG.exception("round error: %s", exc)
-            failed_round = 1
-
-        if cfg.dedup_ttl_days > 0:
+    try:
+        while not stop.is_set():
+            failed_round = 0
             try:
-                removed = store.purge_older_than(cfg.dedup_ttl_days)
-                if removed:
-                    LOG.info("purged %s old dedup rows", removed)
+                if client is not None and not client.is_connected():
+                    await client.connect()
+                stats = await run_round(cfg, store, cfg.keywords, client=client)
+                _metric_inc("rounds_total")
+                LOG.info("round done: sent=%s skipped=%s failed=%s",
+                         stats["sent"], stats["skipped"], stats["failed"])
+                if stats["failed"] > 0:
+                    failed_round = 1
             except Exception as exc:
-                LOG.warning("purge failed: %s", exc)
+                LOG.exception("round error: %s", exc)
+                failed_round = 1
+                _metric_inc("rounds_failed_total")
 
-        if cfg.alert_after_failed_rounds > 0:
-            consecutive_failed = consecutive_failed + 1 if failed_round else 0
-            if consecutive_failed >= cfg.alert_after_failed_rounds:
-                await send_alert(
-                    cfg,
-                    f"pansou-leech-bridge: {consecutive_failed} 轮连续发送失败，"
-                    "请检查容器日志",
-                )
-                consecutive_failed = 0
+            if cfg.dedup_ttl_days > 0:
+                try:
+                    removed = store.purge_older_than(cfg.dedup_ttl_days)
+                    if removed:
+                        LOG.info("purged %s old dedup rows", removed)
+                except Exception as exc:
+                    LOG.warning("purge failed: %s", exc)
 
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=cfg.interval)
-        except TimeoutError:
-            pass
+            if cfg.alert_after_failed_rounds > 0:
+                if failed_round:
+                    consecutive_failed += 1
+                else:
+                    if alerting:
+                        await send_alert(
+                            cfg,
+                            "pansou-leech-bridge: 已恢复，发送恢复正常",
+                            client=client)
+                        alerting = False
+                    consecutive_failed = 0
+                if consecutive_failed >= cfg.alert_after_failed_rounds:
+                    now = time.monotonic()
+                    cooldown = cfg.alert_cooldown_minutes * 60
+                    if last_alert == 0.0 or now - last_alert >= cooldown:
+                        await send_alert(
+                            cfg,
+                            f"pansou-leech-bridge: {consecutive_failed} "
+                            "轮连续发送失败，请检查容器日志",
+                            client=client)
+                        last_alert = now
+                        alerting = True
+                    consecutive_failed = 0
+
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=cfg.interval)
+            except TimeoutError:
+                pass
+    finally:
+        if metrics_task is not None:
+            metrics_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await metrics_task
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
     LOG.info("daemon stopping")
 
 
@@ -1445,9 +1826,9 @@ async def do_status(cfg: Config) -> None:
         data = store.stats()
         p = Path(cfg.db_path)
         data["db_bytes"] = p.stat().st_size if p.exists() else 0
-        data["retry_candidates"] = len(
-            store.retry_candidates(cfg.max_attempts, cfg.pending_retry_hours)
-        )
+        data["retry_candidates"] = len(store.retry_candidates(
+            cfg.max_attempts, cfg.pending_retry_hours,
+            cfg.ack_failed_retry_hours))
         data["pending"] = store.list_status("pending")
         data["failed"] = store.list_status("failed")
         data["by_keyword"] = store.by_keyword()
@@ -1508,7 +1889,7 @@ async def run(cfg: Config, command: str, extra: list[str] | None = None) -> None
         pansou = PansouClient(cfg)
         kws = cfg.keywords or [""]
         for kw in kws:
-            links = pansou.search(kw)
+            links = await asyncio.to_thread(pansou.search, kw)
             print(json.dumps({"keyword": kw, "count": len(links), "links": links},
                              ensure_ascii=False, indent=2))
         return
@@ -1581,6 +1962,7 @@ def main() -> int:
     args = parser.parse_args()
     load_env_file()
     try:
+        load_config_file()
         cfg = Config.from_env()
     except ValueError as exc:
         print(f"config error: {exc}", file=sys.stderr)

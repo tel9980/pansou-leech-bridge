@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.6.0 — 2026-12-22
+
+### 性能与正确性
+- pansou 搜索改在后台线程执行（`asyncio.to_thread`），不再阻塞 daemon 事件循环。
+- 关键词搜索节流/退避：`KEYWORD_SEARCH_INTERVAL_MIN`，同一关键词未到间隔就跳过，
+  没搜到新链接的关键词自动延长下次搜索时间。
+- bot 回报失败的链接可重试：`ACK_FAILED_RETRY_HOURS`，到期后 `failed` 重新进入发送流程。
+- daemon 复用同一个 Telegram 客户端（不再每轮新建连接），告警也走同一连接。
+- 标题去重忽略画质/字幕等质量词（4K、1080P、中字、国语…），避免同片不同版本漏判。
+- 回执匹配增加兜底：bot 没按「回复」方式回消息时，按消息正文里的链接或标题匹配；
+  回执只认 `ACK_MAX_AGE_MINUTES` 内的消息。
+- 去重库增加 `(status, last_attempt_at)`、`(chat_id, status)` 复合索引。
+
+### 功能
+- 可选 `config.toml` 配置文件（键名=环境变量名，环境变量优先）。
+- 可选 Prometheus 指标服务：`METRICS_PORT` / `METRICS_HOST`，提供 `/metrics` 与 `/healthz`。
+- 连续失败告警带冷却（`ALERT_COOLDOWN_MINUTES`），恢复后发恢复通知。
+- 日志链接脱敏（`LOG_REDACT_URLS`，默认开）。
+- 依赖锁定：`requirements.lock.txt`（带哈希），Dockerfile 使用 `--require-hashes`。
+- 镜像构建附带 SBOM 与 provenance（buildx `sbom`/`provenance`），CI 增加镜像 Trivy 扫描。
+- mypy 覆盖测试代码；测试覆盖 92%。
+
+
 ## v0.5.0 — 2026-12-22
 
 ### 正确性（P0）

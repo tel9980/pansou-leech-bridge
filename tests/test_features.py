@@ -1,6 +1,7 @@
 import asyncio
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import bridge
 
@@ -32,8 +33,8 @@ class FakeSession:
         return FakeResp({"merged_by_type": {}})
 
 
-def _cfg(**kw):
-    base = dict(
+def _cfg(**kw: Any):
+    base: dict[str, Any] = dict(
         keywords=["k1"], max_per_run=10, send_interval=0,
         target_chat="-100", api_id=1, api_hash="x",
     )
@@ -111,7 +112,7 @@ def test_normalize_url_strips_tracking_and_slash():
 
 
 def test_title_key():
-    assert bridge.title_key("流浪地球 2023 4K") == "流浪地球20234k"
+    assert bridge.title_key("流浪地球 2023 4K") == "流浪地球2023"
     assert bridge.title_key("!!!") is None
     assert bridge.title_key("") is None
 
@@ -177,7 +178,8 @@ def test_abort_restores_previous_row(tmp_path):
             "UPDATE sent SET status = 'pending', last_attempt_at = ? "
             "WHERE url = 'u1'", (old,))
         claim2 = store.claim("u1", "k1", "-1", link, 3, 24)
-        assert claim2 is not None and claim2.prev["attempts"] == 1
+        assert claim2 is not None and claim2.prev is not None
+        assert claim2.prev["attempts"] == 1
         store.abort("u1", "-1", claim2.prev)
         row = store.conn.execute(
             "SELECT status, attempts, message_id FROM sent").fetchone()
@@ -191,6 +193,7 @@ def test_abort_new_row_deletes_it(tmp_path):
     try:
         link = {"url": "u1", "password": "", "type": "baidu", "note": ""}
         claim = store.claim("u1", "k1", "-1", link, 3, 0)
+        assert claim is not None
         store.abort("u1", "-1", claim.prev)
         assert store.count() == 0
     finally:
@@ -470,7 +473,8 @@ def test_pansou_retries_then_succeeds(monkeypatch):
             return FakeResp({"merged_by_type": {}})
 
     client = bridge.PansouClient(cfg)
-    client.session = FlakySession()
+    fake = FlakySession()
+    client.session = fake  # type: ignore[assignment]
     monkeypatch.setattr(bridge.time, "sleep", lambda *_: None)
     assert client.search("k") == []
-    assert client.session.calls == 3
+    assert fake.calls == 3

@@ -267,10 +267,47 @@ docker run --rm --env-file .env ghcr.io/tel9980/pansou-leech-bridge:latest <命�
 | `ACK_SUCCESS_WORDS` | 见下 | 回执里出现这些词之一判成功（逗号分隔）；默认 `任务已加入队列,开始下载,已完成,上传成功,保存成功,queued,started,completed,success` |
 | `ACK_FAILURE_WORDS` | 见下 | 回执里出现这些词之一判失败；默认 `失败,错误,error,failed` |
 | `ACK_LOOKBACK` | `100` | 回执识别每轮读取每个 chat 最近多少条消息 |
-| `ACK_MAX_AGE_MINUTES` | `120` | 预留（当前版本未使用，回执只看最近 `ACK_LOOKBACK` 条） |
+| `ACK_MAX_AGE_MINUTES` | `120` | 回执消息的最大年龄（分钟），更早的消息不参与匹配；`0` = 不限 |
+| `ACK_FAILED_RETRY_HOURS` | `0` | bot 回报失败（`failed`）后，超过这么多小时允许重发；`0` = 不重试 |
+| `ALERT_COOLDOWN_MINUTES` | `60` | 连续失败告警的冷却时间（分钟）；`0` = 每次失败都发 |
+| `LOG_REDACT_URLS` | `true` | 日志里的网盘链接只保留域名（脱敏）；`false` 打完整链接 |
+| `KEYWORD_SEARCH_INTERVAL_MIN` | `0` | 同一关键词的最短搜索间隔（分钟）；`0` = 每轮都搜，>0 时跳过未到期的关键词 |
+| `METRICS_PORT` | `0` | Prometheus 指标端口；`0` = 关闭（仅 `daemon` 生效） |
+| `METRICS_HOST` | `127.0.0.1` | 指标监听地址；容器外访问需设 `0.0.0.0` |
+| `CONFIG_FILE` | `config.toml` | 可选 TOML 配置文件路径（见下） |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` / `CRITICAL` |
 | `LOG_FORMAT` | `text` | `text` 人类可读；`json` 输出 JSON 行（适合 Loki/ELK 采集） |
 | `ENV_FILE` | `.env` | 自定义 `.env` 文件路径 |
+
+### 6.1 可选 config.toml
+
+不想在 `.env` 里堆变量时，可在工作目录放一个 `config.toml`（或用 `CONFIG_FILE` 指定路径）。
+键名就是环境变量名，**环境变量优先于文件**：
+
+```toml
+KEYWORDS = "速度与激情,凡人修仙传"
+TARGET_CHAT = "-1001234567890"
+INTERVAL_SEC = 1800
+METRICS_PORT = 9109
+METRICS_HOST = "0.0.0.0"
+KEYWORD_SEARCH_INTERVAL_MIN = 60
+LOG_REDACT_URLS = true
+```
+
+注意：`KEYWORDS` 等列表项既可以写成逗号分隔的字符串，也可以写成 TOML 数组
+（`KEYWORDS = ["速度与激情", "凡人修仙传"]`）。
+
+### 6.2 Prometheus 指标（可选）
+
+设 `METRICS_PORT=9109`（`METRICS_HOST=0.0.0.0` 便于容器外抓取）后，`daemon` 会同时
+启动一个只读 HTTP 服务：
+
+- `GET /metrics` — Prometheus 文本格式：`bridge_sent_total{status="done|pending|failed|acked|sending"}`
+  （去重库各状态条数）、`bridge_rounds_total`、`bridge_round_failures_total`、
+  `bridge_last_round_sent`、`bridge_keywords_total`、`bridge_pending_total` 等。
+- `GET /healthz` — 返回 `ok`，可用于容器健康检查/探活。
+
+docker-compose 里映射端口示例：`ports: ["9109:9109"]`。
 
 > **敏感配置用文件注入**：`PANSOU_TOKEN`、`API_HASH`、`PHONE`、`LOGIN_CODE`、`PHONE_HASH`、`TWOFA_PASSWORD`、`TELETHON_SESSION` 都支持写成 `<变量名>_FILE=/path/to/secret`（Docker secrets / K8s Secret 挂载），文件内容会去掉首尾空白后作为变量值；此时不需要在 `.env` 里写明文。
 

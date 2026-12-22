@@ -18,5 +18,10 @@ RUN useradd -m -u 10001 bridge \
 USER bridge
 VOLUME ["/app/data"]
 
+# 只做去重库的只读探测，不连 Telegram、不访问 pansou。
+# 用 bridge.py ping 而不是 check：未配置会话时 check 会退出非 0，健康检查会误判。
+HEALTHCHECK --interval=60s --timeout=10s --start-period=20s --retries=3 \
+  CMD ["python3", "bridge.py", "ping"]
+
 ENTRYPOINT ["python3", "bridge.py"]
 CMD ["daemon"]

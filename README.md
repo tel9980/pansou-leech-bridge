@@ -7,7 +7,7 @@ pansou /api/search ──> bridge ──"/mirror <url>"──> Telegram chat ─
 ```
 
 - **仓库**：https://github.com/tel9980/pansou-leech-bridge
-- **镜像**：`ghcr.io/tel9980/pansou-leech-bridge:latest`（另有 `:main` / `:sha-xxx` 固定版本标签）
+- **镜像**：`ghcr.io/tel9980/pansou-leech-bridge:latest`（另有 `:main` / `:sha-xxx` 固定版本标签）；同时提供 `linux/amd64` 与 `linux/arm64`（群晖、树莓派等 ARM 设备可直接拉取）
 - **协议**：MIT
 
 > **只用 Dockge / 不会敲命令行？** 直接看 [README-Dockge.md](README-Dockge.md)，全程图形界面复制粘贴，无需终端。
@@ -53,11 +53,11 @@ pansou /api/search ──> bridge ──"/mirror <url>"──> Telegram chat ─
 
 1. `POST {PANSOU_URL}/api/search`，body 含 `kw`、`res`、`src`、`refresh` 及可选的 `channels`/`plugins`/`cloud_types`/`filter`。
 2. 从返回的两处结构提取链接：`merged_by_type[类型][].url` 与 `results[].links[].url`，合并后按 URL 去重。
-3. 逐条查 SQLite 去重库 `sent` 表，跳过历史已发链接。
-4. 通过 Telethon 用户会话，向 `TARGET_CHAT` 发送 `{BOT_COMMAND} <url>`（默认 `/mirror <url>`），每条之间间隔 `SEND_INTERVAL_SEC` 秒，达到 `MAX_PER_RUN` 条即停。
-5. 发送成功后把 URL 记入去重库；失败则计数并继续下一条，不中断整轮。
+3. 逐条查 SQLite 去重库 `sent` 表，跳过已发链接（状态 `done`，或 `pending` 且还在重试窗口内）。
+4. 通过 Telethon 用户会话，向 `TARGET_CHAT` 发送 `{BOT_COMMAND} <url>`（默认 `/mirror <url>`；可用 `BOT_COMMAND_TEMPLATE` 自定义，见下），每条之间间隔 `SEND_INTERVAL_SEC` 秒，达到 `MAX_PER_RUN` 条即停。
+5. 发送成功后把 URL 记入去重库；失败则计数并继续下一条，不中断整轮，失败的链接不记录、下一轮会再试。
 
-`daemon` 模式下按 `INTERVAL_SEC` 秒循环，并依次轮转 `KEYWORDS` 里的关键词（每轮换一个）。
+`daemon` 模式下按 `INTERVAL_SEC` 秒循环，每轮遍历 `KEYWORDS` 里的全部关键词，`MAX_PER_RUN` 是整轮共享的发送预算。
 
 ---
 
@@ -172,7 +172,7 @@ INFO bridge: daemon started: interval=3600s keywords=['速度与激情', '凡人
 INFO bridge: searching keyword='速度与激情'
 INFO bridge: got 12 unique links
 INFO bridge: sent: https://pan.baidu.com/s/xxxx
-INFO bridge: cycle done: sent=10 skipped=2 failed=0
+INFO bridge: round done: sent=10 skipped=2 failed=0
 ```
 
 > 干跑（`DRY_RUN=true`）**不会**写入去重库，正式启动后这些链接会被重新发送一轮。
@@ -188,7 +188,9 @@ INFO bridge: cycle done: sent=10 skipped=2 failed=0
 | `check` | 检查 pansou `/api/health`、Telegram 授权、目标 chat 可访问；不发送任何消息 | ✅（`DRY_RUN=true` 时跳过 Telegram 检查） |
 | `search` | 逐个关键词调用 pansou，把结果以 JSON 打印到 stdout | ❌ |
 | `once` | 跑一轮：搜索 → 去重 → 发送，然后退出（适合 cron / GitHub Actions 定时任务） | ✅ |
-| `daemon` | 每 `INTERVAL_SEC` 秒跑一轮并轮转关键词，常驻（Docker 默认命令） | ✅ |
+| `daemon` | 每 `INTERVAL_SEC` 秒跑一轮，每轮遍历全部关键词，常驻（Docker 默认命令） | ✅ |
+| `status` | 打印去重库统计（总数、各状态数量、最近记录、DB 大小、待重试条数）的 JSON | ❌ |
+| `ping` | 只读探测去重库是否可访问，成功打印 `PONG`；Docker `HEALTHCHECK` 用它 | ❌ |
 
 ```bash
 docker compose run --rm bridge <命令>        # compose 方式
@@ -211,7 +213,7 @@ docker run --rm --env-file .env ghcr.io/tel9980/pansou-leech-bridge:latest <命�
 |---|---|---|
 | `PANSOU_URL` | `http://127.0.0.1:8888` | pansou 服务地址（末尾斜杠自动去掉） |
 | `PANSOU_TOKEN` | 空 | pansou JWT；开启 `AUTH_ENABLED` 时必填，以 `Bearer <token>` 发送 |
-| `KEYWORDS` | 空 | 搜索关键词，英文逗号分隔；`once`/`daemon` 必填，`daemon` 轮转使用 |
+| `KEYWORDS` | 空 | 搜索关键词，英文逗号分隔；`once`/`daemon` 必填，每轮全部遍历 |
 | `CLOUD_TYPES` | 全部 | 限定网盘类型，如 `baidu,quark,aliyun,115` |
 | `CHANNELS` | pansou 默认 | 限定 telegram 频道，如 `tgsearchers7,tgsearchers3` |
 | `PLUGINS` | pansou 默认 | 限定 pansou 插件，如 `labi,zhizhen,shandian,duoduo,muou` |
@@ -228,6 +230,7 @@ docker run --rm --env-file .env ghcr.io/tel9980/pansou-leech-bridge:latest <命�
 |---|---|---|
 | `TARGET_CHAT` | 空 | 发命令的目标 chat id（`-100` 开头），发送类命令必填 |
 | `BOT_COMMAND` | `/mirror` | `/mirror` = 搬运到网盘；`/leech` = 下载并上传到 Telegram |
+| `BOT_COMMAND_TEMPLATE` | 空 | 自定义发送内容模板，如 `/mirror {url} {password}`；可用占位符 `{command}` `{url}` `{password}` `{type}` `{note}`。留空则发送 `{BOT_COMMAND} <url>` |
 | `API_ID` / `API_HASH` | 空 | my.telegram.org 应用凭据；`sendcode`/`login` 与文件会话必需 |
 | `PHONE` | 空 | 登录手机号，如 `+8613800138000`；不填则交互式询问 |
 | `LOGIN_CODE` | 空 | Telegram 发到 App 的验证码，`login` 非交互登录时必填（用完请清空） |
@@ -244,12 +247,18 @@ docker run --rm --env-file .env ghcr.io/tel9980/pansou-leech-bridge:latest <命�
 | `SEND_INTERVAL_SEC` | `2` | 相邻两条发送间隔（秒） |
 | `INTERVAL_SEC` | `3600` | `daemon` 两轮之间的间隔（秒） |
 | `DRY_RUN` | `false` | `true` 时只打印要发的命令，不真发、不写去重库 |
+| `PENDING_RETRY_HOURS` | `0` | `>0` 时，发送成功的记录先标为 `pending`，超过这么多小时后自动重发；`0` = 不重发（默认） |
+| `MAX_ATTEMPTS` | `3` | 配合 `PENDING_RETRY_HOURS`：单条链接最多发送几次，达到后标为 `done` |
+| `DEDUP_TTL_DAYS` | `0` | 去重库自动清理超过这么多天的记录；`0` = 不清理 |
+| `ALERT_AFTER_FAILED_ROUNDS` | `3` | `daemon` 连续失败这么多轮后向 `TARGET_CHAT` 发一条告警；`0` = 关闭 |
 | `DB_PATH` | `./data/bridge.db` | SQLite 去重库路径 |
 | `PROXY` | 空 | `socks5://host:port`、`socks5h://...` 或 `http://host:port`；`socks5h` 自动按 `socks5` 处理 |
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
 | `ENV_FILE` | `.env` | 自定义 `.env` 文件路径 |
 
-> `BOT_COMMAND` 发的是纯文本 `{BOT_COMMAND} <url>`。如果 netdisk 分享带提取码，当前版本只把 URL 发给 bot（pansou 结果里的 `password` 不会拼进命令）；需要提取码的网盘请确认你的 bot 如何处理。
+> **关于提取码**：默认只发 `{BOT_COMMAND} <url>`，pansou 结果里的 `password` 不会自动拼进去。需要把提取码一起发给 bot 时，用 `BOT_COMMAND_TEMPLATE` 自定义，例如 `BOT_COMMAND_TEMPLATE=/mirror {url} {password}`（你的 bot 需支持该格式）。
+>
+> **关于重试**：Telegram 发送成功只代表「命令已发出」，不代表 bot 真的搬运成功（bot 不会回执）。默认 `PENDING_RETRY_HOURS=0` 不重发，避免同一条链接被重复下载；如果你接受重复风险、更怕漏搬，可设 `PENDING_RETRY_HOURS=6`、`MAX_ATTEMPTS=2`。
 
 ---
 
@@ -321,15 +330,27 @@ SQLite 文件默认在 `./data/bridge.db`，表结构：
 ```sql
 CREATE TABLE sent (
     url TEXT PRIMARY KEY,
-    sent_at TEXT NOT NULL,     -- UTC ISO 时间
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending / done / failed
+    attempts INTEGER NOT NULL DEFAULT 1,
+    sent_at TEXT NOT NULL,     -- 首次发送时间（UTC ISO）
+    last_attempt_at TEXT,      -- 最近一次发送时间
     keyword TEXT,
     chat_id TEXT
 );
 ```
 
-查看已发送数量与最近记录：
+状态含义：
+
+- `pending`：已发送，但还没到重试窗口或还没用完 `MAX_ATTEMPTS`；仅当 `PENDING_RETRY_HOURS > 0` 时出现。
+- `done`：不再发送（已成功且不重试，或重试次数用完）。
+- `failed`：预留状态，当前版本不会写入。
+
+旧版本升级上来的数据库会自动迁移：老记录一律标为 `done`，不会被重复发送。
+
+查看已发送数量与最近记录（`status` 命令直接输出 JSON）：
 
 ```bash
+docker compose run --rm bridge status
 sqlite3 data/bridge.db "SELECT COUNT(*) FROM sent;"
 sqlite3 data/bridge.db "SELECT sent_at, keyword, url FROM sent ORDER BY sent_at DESC LIMIT 10;"
 ```
@@ -346,7 +367,7 @@ docker compose logs --tail=200 bridge
 把 `LOG_LEVEL=DEBUG` 加进 `.env` 可看到每条候选链接与跳过原因：
 
 ```
-DEBUG bridge: skip (already sent): https://pan.baidu.com/s/xxx
+DEBUG bridge: skip (done): https://pan.baidu.com/s/xxx
 DEBUG bridge:   [quark] https://pan.quark.cn/s/yyy ...
 ```
 
@@ -358,6 +379,11 @@ docker compose up -d
 ```
 
 需要固定版本时，把 `docker-compose.yml` 里的 `image` 从 `:latest` 改为 `:sha-<commit>` 或 `:main`。
+
+### 健康检查与资源限制
+
+- `Dockerfile` 内置 `HEALTHCHECK`：每 60 秒执行一次 `python3 bridge.py ping`（只读探测去重库，不连 Telegram、不访问 pansou），容器状态可在 `docker ps` 里看到。
+- 仓库自带的 `docker-compose.yml` 已开启日志轮转（单文件 10 MB、保留 3 个）、`read_only` 根文件系统、`tmpfs /tmp`、`cap_drop: ALL`、`no-new-privileges`，防止日志撑爆磁盘与提权。
 
 ---
 
@@ -378,6 +404,15 @@ python3 bridge.py daemon          # 或 once
 
 脚本启动时会读取 `.env`，无需手动 `source`。Linux 上若系统 Python 启用了 PEP 668，请使用 venv。
 
+### 跑测试
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+pytest -q
+```
+
+CI（GitHub Actions）每次推送与 PR 都会先跑测试，通过后才构建镜像。
+
 ---
 
 ## 10. 常见问题排查
@@ -394,6 +429,9 @@ python3 bridge.py daemon          # 或 once
 | bot 不执行 `/mirror` | 确认 bot 在该 chat 中、命令格式与 bot 配置一致（有些 bot 需设 `OWNER_ID` 或命令前缀）；先手动发一条 `/mirror https://...` 验证 |
 | 代理无效 / 登录超时 | `PROXY` 写容器可访问地址；`socks5h` 会自动归一为 `socks5`；确认代理支持 Telegram |
 | 容器不断重启 | 看 `docker compose logs bridge`；最常见是 `KEYWORDS` 或 `TARGET_CHAT` 为空 |
+| 容器显示 `unhealthy` | 看 `docker compose logs bridge`；`ping` 失败通常是 `DB_PATH` 所在目录不可写或卷没挂对（`./data:/app/data`） |
+| `Invalid BOT_COMMAND_TEMPLATE` | 模板里有不认识的占位符；只能用 `{command}` `{url}` `{password}` `{type}` `{note}`，花括号要写成 `{{` `}}` |
+| 某条链接反复出现 | 它是 `pending` 且超过 `PENDING_RETRY_HOURS` 被重试；确认 bot 已处理后，可用 `status` 查看，或删掉该行 |
 
 ---
 

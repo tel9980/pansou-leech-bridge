@@ -11,8 +11,10 @@ Commands:
               (without LOGIN_CODE it falls back to interactive login)
     check     Validate config, ping pansou, verify Telegram access (no send)
     search    Only query pansou and print results (no Telegram needed)
-    once      One search -> dedup -> send cycle, then exit
+    once      One round over all keywords: search -> dedup -> send, then exit
     daemon    Repeat `once` every INTERVAL_SEC seconds
+    status    Print dedup store statistics (no network)
+    ping      Lightweight liveness check (dedup DB readable); for healthcheck
 
 All configuration comes from environment variables (see config.example.env).
 The .env file is loaded automatically on startup.
@@ -26,9 +28,8 @@ import logging
 import os
 import sqlite3
 import sys
-import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlparse
@@ -114,6 +115,7 @@ class Config:
 
     target_chat: str = ""
     bot_command: str = "/mirror"
+    bot_command_template: str = ""
     api_id: int = 0
     api_hash: str = ""
     phone: str = ""
@@ -130,6 +132,14 @@ class Config:
     dry_run: bool = False
     proxy_url: str = ""
     log_level: str = "INFO"
+
+    # dedup state machine
+    pending_retry_hours: float = 0.0   # 0 = never auto-retry
+    max_attempts: int = 3
+    dedup_ttl_days: int = 0            # 0 = never purge
+
+    # alerting
+    alert_after_failed_rounds: int = 3  # 0 = disabled
 
     telethon_proxy: tuple | None = None
     requests_proxies: dict | None = None
@@ -151,6 +161,7 @@ class Config:
             request_timeout=int(os.getenv("REQUEST_TIMEOUT", "60")),
             target_chat=os.getenv("TARGET_CHAT", ""),
             bot_command=os.getenv("BOT_COMMAND", "/mirror"),
+            bot_command_template=os.getenv("BOT_COMMAND_TEMPLATE", ""),
             api_id=int(os.getenv("API_ID", "0") or 0),
             api_hash=os.getenv("API_HASH", ""),
             phone=os.getenv("PHONE", ""),
@@ -166,6 +177,12 @@ class Config:
             dry_run=_bool(os.getenv("DRY_RUN")),
             proxy_url=os.getenv("PROXY", ""),
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
+            pending_retry_hours=float(os.getenv("PENDING_RETRY_HOURS", "0") or 0),
+            max_attempts=int(os.getenv("MAX_ATTEMPTS", "3")),
+            dedup_ttl_days=int(os.getenv("DEDUP_TTL_DAYS", "0") or 0),
+            alert_after_failed_rounds=int(
+                os.getenv("ALERT_AFTER_FAILED_ROUNDS", "3")
+            ),
         )
         cfg.telethon_proxy, cfg.requests_proxies = _parse_proxy(cfg.proxy_url)
         return cfg
@@ -178,6 +195,31 @@ class Config:
             missing.append("API_ID/API_HASH (or TELETHON_SESSION)")
         if missing:
             raise ValueError("Missing required config: " + ", ".join(missing))
+
+
+def build_command(cfg: Config, link: dict[str, str]) -> str:
+    """Build the Telegram command text for one link.
+
+    With ``BOT_COMMAND_TEMPLATE`` set, placeholders ``{command} {url}
+    {password} {type} {note}`` are substituted. Otherwise the legacy
+    ``{BOT_COMMAND} {url}`` format is used.
+    """
+    if cfg.bot_command_template:
+        try:
+            text = cfg.bot_command_template.format(
+                command=cfg.bot_command,
+                url=link.get("url", ""),
+                password=link.get("password", ""),
+                type=link.get("type", ""),
+                note=link.get("note", ""),
+            )
+        except (KeyError, IndexError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid BOT_COMMAND_TEMPLATE ({exc}); "
+                "allowed placeholders: {command} {url} {password} {type} {note}"
+            ) from exc
+        return " ".join(text.split())
+    return f"{cfg.bot_command} {link['url']}"
 
 
 # --------------------------------------------------------------------------- #
@@ -264,37 +306,158 @@ def _dedupe(links: Iterable[dict[str, str]]) -> list[dict[str, str]]:
 # --------------------------------------------------------------------------- #
 # dedup store
 # --------------------------------------------------------------------------- #
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 class DedupStore:
+    """SQLite-backed link state.
+
+    States:
+        pending  sent, waiting for the retry window (only when retry enabled)
+        done     no more retries (retry disabled, or max attempts reached)
+        failed   reserved for a permanent send failure
+    """
+
+    SCHEMA = """
+        CREATE TABLE IF NOT EXISTS sent (
+            url TEXT PRIMARY KEY,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 1,
+            sent_at TEXT NOT NULL,
+            last_attempt_at TEXT,
+            keyword TEXT,
+            chat_id TEXT
+        )
+    """
+
     def __init__(self, path: str):
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(p))
-        self.conn.execute(
-            """CREATE TABLE IF NOT EXISTS sent (
-                   url TEXT PRIMARY KEY,
-                   sent_at TEXT NOT NULL,
-                   keyword TEXT,
-                   chat_id TEXT
-               )"""
-        )
+        self._migrate()
+
+    def _migrate(self) -> None:
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(sent)")}
+        if not cols:
+            self.conn.execute(self.SCHEMA)
+            self.conn.commit()
+            return
+        # Old schema (url, sent_at, keyword, chat_id): treat existing rows as
+        # done so an upgrade never re-sends old links.
+        if "status" not in cols:
+            self.conn.execute(
+                "ALTER TABLE sent ADD COLUMN status TEXT NOT NULL DEFAULT 'done'"
+            )
+        if "attempts" not in cols:
+            self.conn.execute(
+                "ALTER TABLE sent ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1"
+            )
+        if "last_attempt_at" not in cols:
+            self.conn.execute("ALTER TABLE sent ADD COLUMN last_attempt_at TEXT")
+            self.conn.execute("UPDATE sent SET last_attempt_at = sent_at")
         self.conn.commit()
 
-    def already_sent(self, url: str) -> bool:
+    def should_skip(self, url: str, max_attempts: int, retry_hours: float
+                    ) -> tuple[bool, str]:
         row = self.conn.execute(
-            "SELECT 1 FROM sent WHERE url = ?", (url,)
+            "SELECT status, attempts, last_attempt_at FROM sent WHERE url = ?",
+            (url,),
         ).fetchone()
-        return row is not None
+        if row is None:
+            return False, ""
+        status, attempts, last_attempt = row
+        if status in ("done", "failed"):
+            return True, status
+        if status != "pending":
+            return True, f"unknown status {status!r}"
+        if attempts >= max_attempts:
+            return True, "pending (max attempts)"
+        if retry_hours <= 0:
+            return True, "pending (retry disabled)"
+        if last_attempt:
+            try:
+                age = (datetime.now(timezone.utc)
+                       - datetime.fromisoformat(last_attempt)).total_seconds()
+            except ValueError:
+                age = retry_hours * 3600
+            if age < retry_hours * 3600:
+                return True, "pending (waiting)"
+        return False, "retry"
 
-    def mark(self, url: str, keyword: str, chat_id: str) -> None:
+    def mark_sent(self, url: str, keyword: str, chat_id: str,
+                  max_attempts: int = 3, retry_enabled: bool = False) -> None:
+        now = _now_iso()
+        row = self.conn.execute(
+            "SELECT attempts FROM sent WHERE url = ?", (url,)
+        ).fetchone()
+        attempts = (row[0] + 1) if row else 1
+        if retry_enabled and attempts < max_attempts:
+            status = "pending"
+        else:
+            status = "done"
+        if row:
+            self.conn.execute(
+                "UPDATE sent SET status = ?, attempts = ?, last_attempt_at = ?, "
+                "keyword = ?, chat_id = ? WHERE url = ?",
+                (status, attempts, now, keyword, str(chat_id), url),
+            )
+        else:
+            self.conn.execute(
+                "INSERT INTO sent (url, status, attempts, sent_at, "
+                "last_attempt_at, keyword, chat_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (url, status, attempts, now, now, keyword, str(chat_id)),
+            )
+        self.conn.commit()
+
+    def mark_failed(self, url: str) -> None:
         self.conn.execute(
-            "INSERT OR REPLACE INTO sent (url, sent_at, keyword, chat_id) "
-            "VALUES (?, ?, ?, ?)",
-            (url, datetime.now(timezone.utc).isoformat(), keyword, str(chat_id)),
+            "UPDATE sent SET status = 'failed' WHERE url = ?", (url,)
         )
         self.conn.commit()
+
+    def purge_older_than(self, days: int) -> int:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        cur = self.conn.execute(
+            "DELETE FROM sent WHERE sent_at < ?", (cutoff,)
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def retry_candidates(self, max_attempts: int, retry_hours: float
+                         ) -> list[str]:
+        out: list[str] = []
+        for (url,) in self.conn.execute(
+            "SELECT url FROM sent WHERE status = 'pending'"
+        ):
+            skip, _ = self.should_skip(url, max_attempts, retry_hours)
+            if not skip:
+                out.append(url)
+        return out
 
     def count(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM sent").fetchone()[0]
+
+    def stats(self, limit: int = 10) -> dict[str, Any]:
+        total = self.count()
+        by_status = {
+            row[0]: row[1]
+            for row in self.conn.execute(
+                "SELECT status, COUNT(*) FROM sent GROUP BY status"
+            )
+        }
+        recent = [
+            {
+                "url": r[0], "status": r[1], "attempts": r[2],
+                "sent_at": r[3], "last_attempt_at": r[4], "keyword": r[5],
+            }
+            for r in self.conn.execute(
+                "SELECT url, status, attempts, sent_at, last_attempt_at, "
+                "keyword FROM sent ORDER BY last_attempt_at DESC LIMIT ?",
+                (limit,),
+            )
+        ]
+        return {"total": total, "by_status": by_status, "recent": recent}
 
     def close(self) -> None:
         self.conn.close()
@@ -413,10 +576,13 @@ async def do_check(cfg: Config) -> None:
         LOG.info("Telegram OK: user=%s target=%s", me.id, entity.id)
 
 
-async def send_links(cfg: Config, store: DedupStore, keyword: str,
-                     links: list[dict[str, str]]) -> tuple[int, int, int]:
-    """Return (sent, skipped, failed)."""
-    sent = skipped = failed = 0
+async def run_round(cfg: Config, store: DedupStore,
+                    keywords: list[str]) -> dict[str, int]:
+    """One round: search every keyword, send up to MAX_PER_RUN new links."""
+    pansou = PansouClient(cfg)
+    stats = {"sent": 0, "skipped": 0, "failed": 0, "searched": 0}
+    retry_enabled = cfg.pending_retry_hours > 0
+
     client_ctx = None
     if not cfg.dry_run:
         cfg.validate_for_send()
@@ -427,45 +593,131 @@ async def send_links(cfg: Config, store: DedupStore, keyword: str,
         await client_ctx.get_entity(cfg.target_chat)  # fail fast on bad chat
 
     try:
-        for link in links:
-            url = link["url"]
-            if store.already_sent(url):
-                skipped += 1
-                LOG.debug("skip (already sent): %s", url)
-                continue
-            if sent >= cfg.max_per_run:
-                LOG.info("hit MAX_PER_RUN=%s, stop", cfg.max_per_run)
-                break
-            text = f"{cfg.bot_command} {url}"
-            if cfg.dry_run:
-                LOG.info("[DRY_RUN] would send: %s", text)
-                sent += 1
-                continue
-            try:
-                await client_ctx.send_message(cfg.target_chat, text)
-                store.mark(url, keyword, cfg.target_chat)
-                sent += 1
-                LOG.info("sent: %s", url)
-                if cfg.send_interval > 0:
-                    await asyncio.sleep(cfg.send_interval)
-            except Exception as exc:
-                failed += 1
-                LOG.warning("send FAILED %s: %s", url, exc)
+        for keyword in keywords:
+            LOG.info("searching keyword=%r", keyword)
+            links = pansou.search(keyword)
+            stats["searched"] += len(links)
+            LOG.info("got %s unique links", len(links))
+            for link in links[:20]:
+                LOG.debug("  [%s] %s %s", link["type"], link["url"],
+                          link["password"])
+            for link in links:
+                if stats["sent"] >= cfg.max_per_run:
+                    LOG.info("hit MAX_PER_RUN=%s, stop", cfg.max_per_run)
+                    return stats
+                url = link["url"]
+                skip, reason = store.should_skip(
+                    url, cfg.max_attempts, cfg.pending_retry_hours
+                )
+                if skip:
+                    stats["skipped"] += 1
+                    LOG.debug("skip (%s): %s", reason, url)
+                    continue
+                text = build_command(cfg, link)
+                if cfg.dry_run:
+                    LOG.info("[DRY_RUN] would send: %s", text)
+                    stats["sent"] += 1
+                    continue
+                try:
+                    await client_ctx.send_message(cfg.target_chat, text)
+                    store.mark_sent(
+                        url, keyword, cfg.target_chat,
+                        max_attempts=cfg.max_attempts,
+                        retry_enabled=retry_enabled,
+                    )
+                    stats["sent"] += 1
+                    LOG.info("sent: %s", url)
+                    if cfg.send_interval > 0:
+                        await asyncio.sleep(cfg.send_interval)
+                except Exception as exc:
+                    stats["failed"] += 1
+                    LOG.warning("send FAILED %s: %s", url, exc)
     finally:
         if client_ctx is not None:
             await client_ctx.disconnect()
-    return sent, skipped, failed
+    return stats
 
 
-async def run_cycle(cfg: Config, store: DedupStore, keyword: str) -> None:
-    pansou = PansouClient(cfg)
-    LOG.info("searching keyword=%r", keyword)
-    links = pansou.search(keyword)
-    LOG.info("got %s unique links", len(links))
-    for link in links[:20]:
-        LOG.debug("  [%s] %s %s", link["type"], link["url"], link["password"])
-    sent, skipped, failed = await send_links(cfg, store, keyword, links)
-    LOG.info("cycle done: sent=%s skipped=%s failed=%s", sent, skipped, failed)
+async def send_alert(cfg: Config, text: str) -> None:
+    """Best-effort alert message to TARGET_CHAT (never raises)."""
+    if cfg.dry_run:
+        LOG.info("[DRY_RUN] alert: %s", text)
+        return
+    try:
+        cfg.validate_for_send()
+        client = make_client(cfg)
+        async with client:
+            await client.connect()
+            if not await client.is_user_authorized():
+                return
+            await client.send_message(cfg.target_chat, text)
+            LOG.info("alert sent: %s", text)
+    except Exception as exc:  # never let an alert break the daemon
+        LOG.warning("alert send FAILED: %s", exc)
+
+
+async def daemon(cfg: Config, store: DedupStore) -> None:
+    consecutive_failed = 0
+    LOG.info("daemon started: interval=%ss keywords=%s", cfg.interval,
+             cfg.keywords)
+    while True:
+        failed_round = 0
+        try:
+            stats = await run_round(cfg, store, cfg.keywords)
+            LOG.info("round done: sent=%s skipped=%s failed=%s",
+                     stats["sent"], stats["skipped"], stats["failed"])
+            if stats["failed"] > 0:
+                failed_round = 1
+        except Exception as exc:
+            LOG.exception("round error: %s", exc)
+            failed_round = 1
+
+        if cfg.dedup_ttl_days > 0:
+            try:
+                removed = store.purge_older_than(cfg.dedup_ttl_days)
+                if removed:
+                    LOG.info("purged %s old dedup rows", removed)
+            except Exception as exc:
+                LOG.warning("purge failed: %s", exc)
+
+        if cfg.alert_after_failed_rounds > 0:
+            consecutive_failed = consecutive_failed + 1 if failed_round else 0
+            if consecutive_failed >= cfg.alert_after_failed_rounds:
+                await send_alert(
+                    cfg,
+                    f"pansou-leech-bridge: {consecutive_failed} 轮连续发送失败，"
+                    "请检查容器日志",
+                )
+                consecutive_failed = 0
+
+        await asyncio.sleep(cfg.interval)
+
+
+def do_ping(cfg: Config) -> None:
+    """Lightweight liveness check: dedup DB exists and is readable."""
+    p = Path(cfg.db_path)
+    if not p.is_file():
+        raise RuntimeError(f"dedup DB not found: {p}")
+    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    try:
+        conn.execute("SELECT 1").fetchone()
+    finally:
+        conn.close()
+    print("PONG")
+
+
+async def do_status(cfg: Config) -> None:
+    store = DedupStore(cfg.db_path)
+    try:
+        data = store.stats()
+        p = Path(cfg.db_path)
+        data["db_bytes"] = p.stat().st_size if p.exists() else 0
+        data["retry_candidates"] = len(
+            store.retry_candidates(cfg.max_attempts, cfg.pending_retry_hours)
+        )
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    finally:
+        store.close()
 
 
 async def run(cfg: Config, command: str) -> None:
@@ -486,25 +738,23 @@ async def run(cfg: Config, command: str) -> None:
             print(json.dumps({"keyword": kw, "count": len(links), "links": links},
                              ensure_ascii=False, indent=2))
         return
+    if command == "ping":
+        do_ping(cfg)
+        return
+    if command == "status":
+        await do_status(cfg)
+        return
 
     store = DedupStore(cfg.db_path)
     try:
         if not cfg.keywords:
             raise ValueError("KEYWORDS is required for once/daemon")
         if command == "once":
-            for kw in cfg.keywords:
-                await run_cycle(cfg, store, kw)
+            stats = await run_round(cfg, store, cfg.keywords)
+            LOG.info("round done: sent=%s skipped=%s failed=%s",
+                     stats["sent"], stats["skipped"], stats["failed"])
             return
-        idx = 0
-        LOG.info("daemon started: interval=%ss keywords=%s", cfg.interval, cfg.keywords)
-        while True:
-            kw = cfg.keywords[idx % len(cfg.keywords)]
-            idx += 1
-            try:
-                await run_cycle(cfg, store, kw)
-            except Exception as exc:
-                LOG.exception("cycle error: %s", exc)
-            await asyncio.sleep(cfg.interval)
+        await daemon(cfg, store)
     finally:
         store.close()
 
@@ -515,7 +765,8 @@ def main() -> int:
         "command",
         nargs="?",
         default="daemon",
-        choices=["sendcode", "login", "check", "search", "once", "daemon"],
+        choices=["sendcode", "login", "check", "search", "once", "daemon",
+                 "status", "ping"],
     )
     args = parser.parse_args()
     load_env_file()

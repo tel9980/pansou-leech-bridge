@@ -124,10 +124,12 @@ INFO bridge: daemon started: interval=3600s keywords=['速度与激情', '凡人
 INFO bridge: searching keyword='速度与激情'
 INFO bridge: got 12 unique links
 INFO bridge: sent: https://pan.baidu.com/s/xxx
-INFO bridge: cycle done: sent=10 skipped=2 failed=0
+INFO bridge: round done: sent=10 skipped=2 failed=0
 ```
 
-**恭喜，部署完成！** 它每小时自动搜一轮，把新链接发到你的群里让 bot 搬运。同一条链接只会发一次（去重库在 `./data/bridge.db`，重启不丢）。
+**恭喜，部署完成！** 它每小时自动搜一轮（每轮把你填的所有关键词都搜一遍），把新链接发到你的群里让 bot 搬运。同一条链接只会发一次（去重库在 `./data/bridge.db`，重启不丢）。
+
+> 群晖、树莓派这类 ARM 设备也能用：镜像同时提供 amd64 和 arm64 版本，Dockge 会自动拉取对应架构。
 
 ---
 
@@ -145,24 +147,39 @@ INFO bridge: cycle done: sent=10 skipped=2 failed=0
 
 ---
 
+## 看状态 / 查健康（可选）
+
+- **容器状态**：Dockge 里容器名旁边会显示 `healthy` / `unhealthy`。镜像自带健康检查（每 60 秒查一次去重库能不能读），`unhealthy` 时看 Logs 是否有数据库路径相关报错。
+- **去重库统计**：想看一共发了多少、有没有待重试的，在 stack 的终端里跑：
+
+  ```
+  docker compose exec bridge python3 bridge.py status
+  ```
+
+  会输出一段 JSON（总数、各状态数量、最近 10 条、数据库大小）。
+
+---
+
 ## 自己检查对不对（对照日志关键词）
 
 | 你看到的现象 | 说明 |
 |---|---|
 | `got N unique links` | pansou 搜到 N 条去重后的链接。N=0 说明关键词太窄或 pansou 没启用插件 |
 | `sent: https://...` | 成功发了一条 `/mirror` 命令给 bot |
-| `skip (already sent): https://...` | 这条以前发过了，跳过（正常） |
-| `cycle done: sent=X skipped=Y failed=Z` | 一轮结束；Z 不为 0 看下面排错 |
+| `skip (done): https://...` | 这条以前发过了，跳过（正常） |
+| `round done: sent=X skipped=Y failed=Z` | 一轮结束；Z 不为 0 看下面排错 |
 | `Telegram not authorized, run login first` | 会话没配对，回第二步重新拿 TELETHON_SESSION |
 | `pansou check FAILED` / 连接拒绝 | PANSOU_URL 填错，容器内 `127.0.0.1` 指自己，要用局域网 IP 或服务名 |
 | `Missing required config: TARGET_CHAT` | chat id 没填或填错，回第一步拿 |
+| 容器显示 `unhealthy` | 一般是有个名字带 `data` 的目录没挂对，检查 compose 里 `./data:/app/data` 这一行 |
+| 某条链接隔几小时又发了一次 | 你开了 `PENDING_RETRY_HOURS`（默认是 0 不重发）；想关掉就删掉那行或改成 0 |
 
 ---
 
 ## 常见问题（小白版）
 
 **Q：Logs 里一堆英文看不懂怎么办？**
-A：只需要找上面那张表里的关键词（`got`、`sent`、`cycle done`、报错那几行），其余不用管。
+A：只需要找上面那张表里的关键词（`got`、`sent`、`round done`、报错那几行），其余不用管。
 
 **Q：为什么我填了 IP 还是连不上 pansou？**
 A：Docker 容器里的 `127.0.0.1` 指的是容器自己，不是你的电脑/NAS。必须填局域网 IP（浏览器能打开的那个地址）。
@@ -178,6 +195,12 @@ A：在 bot 那边设 `DEFAULT_UPLOAD=tg`、`LEECH_DUMP_CHAT=<chat id>`；本 st
 
 **Q：想少发一点、慢一点？**
 A：把 `MAX_PER_RUN` 改小（如 `3`），`SEND_INTERVAL_SEC` 改大（如 `5`）。
+
+**Q：分享链接带提取码，bot 收不到提取码怎么办？**
+A：默认只发 `/mirror 链接`。如果你的 bot 支持，加一行 `BOT_COMMAND_TEMPLATE: "/mirror {url} {password}"`，提取码就会一起发过去。
+
+**Q：发送成功但 bot 没搬，能不能自动重发？**
+A：默认不能判断 bot 是否搬成功（bot 不回执），所以默认不重发。愿意接受重复风险的话，加 `PENDING_RETRY_HOURS: "6"`、`MAX_ATTEMPTS: "2"`。
 
 ---
 
@@ -209,6 +232,12 @@ A：把 `MAX_PER_RUN` 改小（如 `3`），`SEND_INTERVAL_SEC` 改大（如 `5`
       INTERVAL_SEC: "3600"
       DRY_RUN: "false"
       LOG_LEVEL: "INFO"
+      # 以下都是可选，不填用默认值
+      # BOT_COMMAND_TEMPLATE: "/mirror {url} {password}"
+      # PENDING_RETRY_HOURS: "0"
+      # MAX_ATTEMPTS: "3"
+      # DEDUP_TTL_DAYS: "90"
+      # ALERT_AFTER_FAILED_ROUNDS: "3"
 ```
 > 这个模板里不用填 `LOGIN_CODE` / `PHONE_HASH` / `TWOFA_PASSWORD`——登录那一步已经做完了。
 

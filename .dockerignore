@@ -1,0 +1,16 @@
+.git
+.gitignore
+.env
+.env.*
+data/
+tests/
+conftest.py
+*.md
+README*.md
+Dockerfile
+docker-compose.yml
+.github/
+requirements-dev.txt
+__pycache__/
+*.pyc
+.pytest_cache/

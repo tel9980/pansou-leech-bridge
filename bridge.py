@@ -50,6 +50,31 @@ def _bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def load_env_file(path: str | None = None) -> None:
+    """Load KEY=VALUE pairs from a .env file without overriding real env vars.
+
+    Real environment variables (e.g. injected by Docker) take precedence.
+    Supports inline comments after whitespace ``KEY=value # comment`` and
+    quoted values. Missing file is a no-op.
+    """
+    target = Path(path or os.getenv("ENV_FILE", ".env"))
+    if not target.is_file():
+        return
+    for raw in target.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key, val = key.strip(), val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        else:
+            marker = val.find(" #")
+            if marker != -1:
+                val = val[:marker].rstrip()
+        os.environ.setdefault(key, val)
+
+
 def _parse_proxy(url: str | None) -> tuple[tuple | None, dict | None]:
     """Return (telethon_proxy_tuple, requests_proxies_dict)."""
     if not url:
@@ -434,6 +459,7 @@ def main() -> int:
         choices=["login", "check", "search", "once", "daemon"],
     )
     args = parser.parse_args()
+    load_env_file()
     cfg = Config.from_env()
     logging.basicConfig(
         level=getattr(logging, cfg.log_level, logging.INFO),
